@@ -1,53 +1,30 @@
 """
-schemas.py - Help Me Tidy（空間魔法師）資料模型與規格定義
-嚴格遵循 BACKEND_API.md 與 FRONTEND_API.md 規範（Pydantic v2）。
+backend/schemas.py - Help Me Tidy HTTP 整合層資料模型
+核心領域模型（SceneAnalysis, Question, Plan, PlanStep, Assignment, Requirement, Requirements, State）
+直接從組員 B 的 help_me_tidy 匯入，確保全專案只有一份定義。
+本檔僅保留 HTTP 層專用的請求、回應與細部紀錄模型（FRONTEND_API.md）。
 """
 
 from enum import Enum
-from typing import Any, Dict, Generic, List, Optional, TypeVar
+from typing import Any, Dict, List, Optional
 
 from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
+# 直接匯入組員 B 的核心模型（單一事實來源）
+from help_me_tidy.scene import Question, SceneAnalysis
+from help_me_tidy.tools import (
+    Assignment,
+    Plan,
+    PlanStep,
+    Requirement,
+    Requirements,
+    State,
+)
+
 
 # ==============================================================================
-# 1. 列舉定義 (Enums) - 全部採用小寫 snake_case
+# 1. HTTP 層專用列舉
 # ==============================================================================
-
-
-class RegionAvailability(str, Enum):
-    AVAILABLE = "available"
-    UNAVAILABLE = "unavailable"
-    UNKNOWN = "unknown"
-
-
-class SpatialRelationType(str, Enum):
-    INSIDE = "inside"
-    ON = "on"
-    NEAR = "near"
-
-
-class RequirementKind(str, Enum):
-    HARD_CONSTRAINT = "hard_constraint"
-    PREFERENCE = "preference"
-    USAGE = "usage"
-
-
-class RequirementRule(str, Enum):
-    FORBIDDEN_REGION = "forbidden_region"
-    REQUIRED_REGION = "required_region"
-    KEEP_REGION_EMPTY = "keep_region_empty"
-    USAGE_FREQUENCY = "usage_frequency"
-    NOTE = "note"
-
-
-class FitStatus(str, Enum):
-    CONFIRMED = "confirmed"
-    UNKNOWN = "unknown"
-
-
-class StepStatus(str, Enum):
-    PENDING = "pending"
-    COMPLETED = "completed"
 
 
 class LocationSource(str, Enum):
@@ -68,7 +45,7 @@ class MessageRole(str, Enum):
 
 
 # ==============================================================================
-# 2. 共用錯誤與內部工具回傳外殼 (Error & Tool Envelope)
+# 2. HTTP 層共用模型（補齊 help_me_tidy.tools.State 中宣告為 dict 的欄位）
 # ==============================================================================
 
 
@@ -81,156 +58,12 @@ class Error(BaseModel):
     details: Dict[str, Any] = Field(default_factory=dict)
 
 
-T = TypeVar("T")
-
-
-class ToolEnvelope(BaseModel, Generic[T]):
-    """Agent 工具與後端可信服務接口的統一回傳外殼"""
-
-    ok: bool
-    data: Optional[T] = None
-    error: Optional[Error] = None
-    revision: Optional[int] = Field(default=None, ge=0)
-
-    @model_validator(mode="after")
-    def check_envelope_consistency(self) -> "ToolEnvelope[T]":
-        if self.ok and self.error is not None:
-            raise ValueError("ok 為 true 時，error 必須為 null")
-        if not self.ok:
-            if self.data is not None:
-                raise ValueError("ok 為 false 時，data 必須為 null")
-            if self.error is None:
-                raise ValueError("ok 為 false 時，error 不可為 null")
-        return self
-
-
-# ==============================================================================
-# 3. 核心領域模型 (BACKEND_API.md 第 2 節)
-# ==============================================================================
-
-
 class ImageRef(BaseModel):
     """已上傳且屬於該 session 的圖片引用（不含本機路徑或 base64）"""
 
     image_id: str
     mime_type: str
     size_bytes: int = Field(..., ge=0)
-
-
-class Dimensions(BaseModel):
-    """空間尺寸（有值時必須嚴格大於 0）"""
-
-    width_cm: Optional[float] = Field(default=None, gt=0)
-    depth_cm: Optional[float] = Field(default=None, gt=0)
-    height_cm: Optional[float] = Field(default=None, gt=0)
-
-
-class Item(BaseModel):
-    item_id: str
-    name: str
-    observed_region_id: Optional[str] = None
-    observation: str
-    needs_confirmation: bool
-
-
-class Region(BaseModel):
-    region_id: str
-    name: str
-    availability: RegionAvailability
-    dimensions: Dimensions = Field(default_factory=Dimensions)
-    needs_confirmation: bool
-
-
-class SpatialRelation(BaseModel):
-    """僅表達照片觀察，並非使用者確認位置"""
-
-    item_id: str
-    region_id: str
-    relation: SpatialRelationType
-
-
-class Question(BaseModel):
-    question_id: str
-    text: str
-    related_ids: List[str] = Field(default_factory=list)
-
-
-class SceneAnalysis(BaseModel):
-    image_ids: List[str]
-    items: List[Item]
-    regions: List[Region]
-    relations: List[SpatialRelation]
-    questions: List[Question]
-    confirmed: bool
-
-
-class Requirement(BaseModel):
-    requirement_id: str
-    kind: RequirementKind
-    rule: RequirementRule
-    item_ids: List[str] = Field(default_factory=list)
-    region_ids: List[str] = Field(default_factory=list)
-    value: Optional[str] = None
-    source_text: str
-
-    @model_validator(mode="after")
-    def check_requirement_rules(self) -> "Requirement":
-        if self.rule in (
-            RequirementRule.FORBIDDEN_REGION,
-            RequirementRule.REQUIRED_REGION,
-        ):
-            if not self.item_ids or not self.region_ids:
-                raise ValueError(f"{self.rule.value} 至少須指定一個 item 與一個 region")
-            if self.rule == RequirementRule.REQUIRED_REGION and len(self.region_ids) != 1:
-                raise ValueError("required_region 只允許指定一個目標 region")
-        elif self.rule == RequirementRule.KEEP_REGION_EMPTY:
-            if not self.region_ids:
-                raise ValueError("keep_region_empty 必須指定至少一個 region")
-            if self.item_ids:
-                raise ValueError("keep_region_empty 的 item_ids 必須為空")
-        elif self.rule == RequirementRule.USAGE_FREQUENCY:
-            if not self.item_ids:
-                raise ValueError("usage_frequency 必須指定至少一個 item")
-        return self
-
-
-class Requirements(BaseModel):
-    entries: List[Requirement] = Field(default_factory=list)
-    questions: List[Question] = Field(default_factory=list)
-
-
-class Assignment(BaseModel):
-    item_id: str
-    region_id: str
-    reason: str
-    fit_status: FitStatus
-
-
-class PlanStep(BaseModel):
-    step_id: str
-    instruction: str
-    item_ids: List[str] = Field(..., min_length=1)
-    target_region_id: str
-    status: StepStatus
-    completed_at: Optional[AwareDatetime] = None
-
-    @model_validator(mode="after")
-    def check_completion_timestamp(self) -> "PlanStep":
-        if self.status == StepStatus.COMPLETED and self.completed_at is None:
-            raise ValueError("status 為 completed 時，completed_at 必須有值")
-        if self.status == StepStatus.PENDING and self.completed_at is not None:
-            raise ValueError("status 為 pending 時，completed_at 必須為 null")
-        return self
-
-
-class Plan(BaseModel):
-    plan_id: str
-    plan_version: int = Field(..., ge=1)
-    based_on_revision: int = Field(..., ge=0)
-    change_reason: str
-    assignments: List[Assignment]
-    steps: List[PlanStep]
-    pending_confirmations: List[str] = Field(default_factory=list)
 
 
 class LocationRecord(BaseModel):
@@ -258,6 +91,8 @@ class Message(BaseModel):
 
 
 class AgentResult(BaseModel):
+    """POST /plans 與 POST /messages 的統一回傳格式"""
+
     request_id: str
     session_id: str
     revision: int = Field(..., ge=0)
@@ -285,11 +120,15 @@ class AgentResult(BaseModel):
 
 
 class SessionState(BaseModel):
+    """GET /sessions/{sid} 回傳的完整會話狀態（對齊 help_me_tidy.tools.State）"""
+
     session_id: str
     revision: int = Field(default=0, ge=0)
     images: List[ImageRef] = Field(default_factory=list)
     scene: Optional[SceneAnalysis] = None
-    requirements: Requirements = Field(default_factory=Requirements)
+    requirements: Requirements = Field(
+        default_factory=lambda: Requirements(entries=[], questions=[])
+    )
     current_plan: Optional[Plan] = None
     locations: List[LocationRecord] = Field(default_factory=list)
     pending_questions: List[Question] = Field(default_factory=list)
@@ -297,43 +136,7 @@ class SessionState(BaseModel):
 
 
 # ==============================================================================
-# 4. Agent 工具專用輔助模型 (BACKEND_API.md 第 5 節)
-# ==============================================================================
-
-
-class RegionUpdate(BaseModel):
-    region_id: str
-    availability: Optional[RegionAvailability] = None
-    dimensions: Optional[Dimensions] = None
-
-    @model_validator(mode="after")
-    def check_at_least_one_field(self) -> "RegionUpdate":
-        if self.availability is None and self.dimensions is None:
-            raise ValueError("RegionUpdate 至少須提供 availability 或 dimensions 其中之一")
-        return self
-
-
-class Violation(BaseModel):
-    code: str
-    message: str
-    related_ids: List[str] = Field(default_factory=list)
-
-
-class PlanValidationData(BaseModel):
-    valid: bool
-    violations: List[Violation] = Field(default_factory=list)
-    warnings: List[str] = Field(default_factory=list)
-    validated_revision: int = Field(..., ge=0)
-
-
-class LocationLookupData(BaseModel):
-    item_id: str
-    location: Optional[LocationRecord] = None
-    suggested_region_id: Optional[str] = None
-
-
-# ==============================================================================
-# 5. 前端 HTTP API 請求與回應模型 (FRONTEND_API.md 第 3、5 節)
+# 3. 前端 HTTP API 請求與回應模型（FRONTEND_API.md 第 3、5 節）
 # ==============================================================================
 
 
@@ -431,3 +234,40 @@ class ItemLocationResponse(BaseModel):
     item_id: str
     location: Optional[LocationRecord] = None
     suggested_region_id: Optional[str] = None
+
+
+__all__ = [
+    # 匯入自 help_me_tidy
+    "Question",
+    "SceneAnalysis",
+    "Assignment",
+    "Plan",
+    "PlanStep",
+    "Requirement",
+    "Requirements",
+    "State",
+    # HTTP 層定義
+    "LocationSource",
+    "AgentStatus",
+    "MessageRole",
+    "Error",
+    "ImageRef",
+    "LocationRecord",
+    "Message",
+    "AgentResult",
+    "SessionState",
+    "HttpErrorResponse",
+    "CreateSessionRequest",
+    "CreateSessionResponse",
+    "UploadImagesResponse",
+    "AnalyzeSceneRequest",
+    "ConfirmSceneRequest",
+    "SceneResponse",
+    "CreatePlanRequest",
+    "SendMessageRequest",
+    "CompleteStepRequest",
+    "CompleteStepResponse",
+    "ConfirmLocationRequest",
+    "ConfirmLocationResponse",
+    "ItemLocationResponse",
+]
