@@ -13,7 +13,13 @@ from pathlib import Path
 from threading import RLock
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from help_me_tidy.scene import Question, SceneAnalysis, allocate_id
+from help_me_tidy.scene import (
+    Question,
+    SceneAnalysis,
+    allocate_id,
+    confirm_scene as core_confirm_scene,
+)
+
 from help_me_tidy.tools import (
     Record,
     State,

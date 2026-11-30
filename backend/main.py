@@ -13,6 +13,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from help_me_tidy.scene import Question
 
 from help_me_tidy.scene import Question, SceneAnalysis, allocate_id
 from help_me_tidy.tools import Plan, Requirements, ToolContext, Tools, UserActions
@@ -618,11 +619,19 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+from backend.agent_adapter import HybridAgent
+
+backend = SQLiteBackend()
+tools = Tools(backend)
+user_actions = UserActions(backend)
+agent: AgentModuleProtocol = HybridAgent()
+
+"""
 backend = SQLiteBackend()
 tools = Tools(backend)
 user_actions = UserActions(backend)
 agent: AgentModuleProtocol = MockAgent()
-
+"""
 
 def configure_runtime(
     new_backend: SQLiteBackend, new_agent: Optional[AgentModuleProtocol] = None
