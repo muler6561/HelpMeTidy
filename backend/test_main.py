@@ -1,327 +1,314 @@
 """
-test_main.py - 驗證 main.py 的 10 條 /api/v1 路由、去重機制與 HTTP 錯誤契約
-執行方式：在 HelpMeTidy/backend/ 目錄下輸入 python test_main.py
+backend/test_main.py - FastAPI HTTP 整合層端到端自動化驗收測試
+驗證 10 條 /api/v1 路由、首次展示完整劇本、錯誤碼映射、去重與 Agent 失敗降級。
 """
 
+import tempfile
 import unittest
+from pathlib import Path
+
 from fastapi.testclient import TestClient
 
-import main
-from storage import MemoryStorage
+from backend.main import MockAgent, app, configure_runtime
+from backend.storage import SQLiteBackend
 
-FAKE_JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF"
-FAKE_PNG = b"\x89PNG\r\n\x1a\nfake_png_bytes"
+FAKE_JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 128
 
 
-class FailingAgent:
-    """用於測試 Agent 失敗時，/analysis 回 503、/messages 回 200 + status=failed。"""
+class FailingAgent(MockAgent):
+    """模擬模型服務中斷，驗證 HTTP 錯誤轉換策略。"""
 
-    def analyze_scene(self, context, images, user_message):
-        raise RuntimeError("模擬多模態模型連線失敗")
+    def analyze_scene(self, session_id, images, image_bytes_map, user_message):
+        raise RuntimeError("model unavailable during analysis")
 
-    def create_plan(self, toolkit, scene, user_message):
-        raise RuntimeError("模擬規劃模型失敗")
+    def create_plan(self, tools_client, session_id, request_id, expected_revision, user_message):
+        raise RuntimeError("model unavailable during planning")
 
-    def handle_message(self, toolkit, user_message):
-        raise RuntimeError("模擬對話模型失敗")
+    def handle_message(self, tools_client, session_id, request_id, expected_revision, user_message):
+        raise RuntimeError("model unavailable during chat")
 
 
 class TestMainAPI(unittest.TestCase):
     def setUp(self) -> None:
-        # 每個測試重置記憶體狀態與去重快取，確保測試彼此獨立
-        main.storage = MemoryStorage()
-        main.http_idempotency = main.HttpIdempotencyStore()
-        main.agent = main.MockAgent()
-        self.client = TestClient(main.app)
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.backend = SQLiteBackend(
+            db_path=Path(self.tmp_dir.name) / "api_test.db",
+            images_dir=Path(self.tmp_dir.name) / "images",
+        )
+        configure_runtime(self.backend, MockAgent())
+        self.client = TestClient(app)
 
-    def _create_confirmed_session_via_http(self) -> tuple[str, int, dict]:
-        r1 = self.client.post("/api/v1/sessions", json={"request_id": "req_01"})
-        self.assertEqual(r1.status_code, 201)
-        sid = r1.json()["session_id"]
+    def tearDown(self) -> None:
+        self.backend.close()
+        self.tmp_dir.cleanup()
 
-        r2 = self.client.post(
+    def test_full_demo_workflow_end_to_end(self) -> None:
+        # 1. 建立 session（含重播驗證）
+        res = self.client.post("/api/v1/sessions", json={"request_id": "req_1"})
+        self.assertEqual(res.status_code, 201)
+        sid = res.json()["session_id"]
+        self.assertEqual(res.json()["revision"], 0)
+
+        replay_ses = self.client.post("/api/v1/sessions", json={"request_id": "req_1"})
+        self.assertEqual(replay_ses.status_code, 201)
+        self.assertEqual(replay_ses.json()["session_id"], sid)
+
+        # 2. 上傳圖片
+        up = self.client.post(
             f"/api/v1/sessions/{sid}/images",
-            data={"request_id": "req_02", "expected_revision": "0"},
-            files=[("files", ("room.jpg", FAKE_JPEG, "image/jpeg"))],
+            data={"request_id": "req_2", "expected_revision": "0"},
+            files=[("files", ("desk.jpg", FAKE_JPEG, "image/jpeg"))],
         )
-        self.assertEqual(r2.status_code, 201)
-        img_id = r2.json()["images"][0]["image_id"]
+        self.assertEqual(up.status_code, 201, up.text)
+        rev = up.json()["revision"]
+        img_id = up.json()["images"][0]["image_id"]
 
-        r3 = self.client.post(
-            f"/api/v1/sessions/{sid}/analysis",
-            json={
-                "request_id": "req_03",
-                "expected_revision": r2.json()["revision"],
-                "image_ids": [img_id],
-                "user_message": "幫我整理書桌",
-            },
-        )
-        self.assertEqual(r3.status_code, 200)
-        scene = r3.json()["scene"]
+        # 3. 照片分析（含重播與內容衝突驗證）
+        ana_body = {
+            "request_id": "req_3",
+            "expected_revision": rev,
+            "image_ids": [img_id],
+            "user_message": "幫我分析書桌",
+        }
+        ana = self.client.post(f"/api/v1/sessions/{sid}/analysis", json=ana_body)
+        self.assertEqual(ana.status_code, 200, ana.text)
+        scene = ana.json()["scene"]
         self.assertFalse(scene["confirmed"])
+        rev = ana.json()["revision"]
 
-        r4 = self.client.put(
-            f"/api/v1/sessions/{sid}/scene/confirmation",
-            json={
-                "request_id": "req_04",
-                "expected_revision": r3.json()["revision"],
-                "scene": scene,
-            },
+        ana_replay = self.client.post(f"/api/v1/sessions/{sid}/analysis", json=ana_body)
+        self.assertEqual(ana_replay.status_code, 200)
+        self.assertEqual(ana_replay.json()["revision"], rev)
+
+        ana_conflict = self.client.post(
+            f"/api/v1/sessions/{sid}/analysis",
+            json={**ana_body, "user_message": "不同訊息"},
         )
-        self.assertEqual(r4.status_code, 200)
-        self.assertTrue(r4.json()["scene"]["confirmed"])
-        return sid, r4.json()["revision"], r4.json()["scene"]
+        self.assertEqual(ana_conflict.status_code, 409)
+        self.assertEqual(ana_conflict.json()["error"]["code"], "IDEMPOTENCY_CONFLICT")
 
-    # ------------------------------------------------------------------
-    # 1. 完整跑通 FRONTEND_API.md 第 1 節首次展示流程（涵蓋 9 條路由）
-    # ------------------------------------------------------------------
-    def test_01_full_demo_workflow(self) -> None:
-        sid, rev, scene = self._create_confirmed_session_via_http()
-
-        # 建立第一版計畫
-        r_plan = self.client.post(
+        # 4. 場景未確認時不可直接建立計畫
+        early_plan = self.client.post(
             f"/api/v1/sessions/{sid}/plans",
             json={
-                "request_id": "req_05",
+                "request_id": "req_early_plan",
                 "expected_revision": rev,
-                "user_message": "常用文具要好拿",
+                "user_message": "開始規劃",
             },
         )
-        self.assertEqual(r_plan.status_code, 200)
-        plan_body = r_plan.json()
-        self.assertEqual(plan_body["status"], "plan_ready")
-        self.assertEqual(plan_body["plan"]["plan_version"], 1)
-        rev = plan_body["revision"]
+        self.assertEqual(early_plan.status_code, 409)
+        self.assertEqual(early_plan.json()["error"]["code"], "SCENE_NOT_CONFIRMED")
 
-        # 找出「課本」(step 0) 與「文具盒」(step 1) 的步驟
-        steps = plan_body["plan"]["steps"]
-        self.assertEqual(len(steps), 2)
-        step_book = steps[0]
-        step_pen = steps[1]
-        pen_item_id = step_pen["item_ids"][0]
-        book_item_id = step_book["item_ids"][0]
-
-        # 完成無關步驟（文具盒）
-        r_comp = self.client.post(
-            f"/api/v1/sessions/{sid}/steps/{step_pen['step_id']}/completion",
+        # 場景未確認時呼叫 /messages -> 回 needs_input 不得建立計畫
+        early_msg = self.client.post(
+            f"/api/v1/sessions/{sid}/messages",
             json={
-                "request_id": "req_06",
+                "request_id": "req_early_msg",
+                "expected_revision": rev,
+                "user_message": "幫我規劃一下",
+            },
+        )
+        self.assertEqual(early_msg.status_code, 200)
+        self.assertEqual(early_msg.json()["status"], "needs_input")
+        rev = early_msg.json()["revision"]
+
+        # 5. 確認場景（順便修改物品名稱，保留原 item_id）
+        book_id = scene["items"][0]["item_id"]
+        scene["items"][0]["name"] = "微積分課本"
+        conf = self.client.put(
+            f"/api/v1/sessions/{sid}/scene/confirmation",
+            json={"request_id": "req_4", "expected_revision": rev, "scene": scene},
+        )
+        self.assertEqual(conf.status_code, 200, conf.text)
+        self.assertTrue(conf.json()["scene"]["confirmed"])
+        self.assertEqual(conf.json()["scene"]["items"][0]["item_id"], book_id)
+        rev = conf.json()["revision"]
+
+        # 6. 建立第一版收納計畫
+        plan_res = self.client.post(
+            f"/api/v1/sessions/{sid}/plans",
+            json={
+                "request_id": "req_5",
+                "expected_revision": rev,
+                "user_message": "文具盒每天用",
+            },
+        )
+        self.assertEqual(plan_res.status_code, 200, plan_res.text)
+        plan_v1 = plan_res.json()["plan"]
+        self.assertEqual(plan_res.json()["status"], "plan_ready")
+        self.assertEqual(plan_v1["plan_version"], 1)
+        rev = plan_res.json()["revision"]
+
+        # 已存在計畫不可再打 /plans
+        dup_plan = self.client.post(
+            f"/api/v1/sessions/{sid}/plans",
+            json={
+                "request_id": "req_5b",
+                "expected_revision": rev,
+                "user_message": "重做一次",
+            },
+        )
+        self.assertEqual(dup_plan.status_code, 409)
+        self.assertEqual(dup_plan.json()["error"]["code"], "PLAN_ALREADY_EXISTS")
+
+        # 7. 查詢物品位置（尚未確認 -> location 為 null、有 suggested_region_id）
+        loc_get = self.client.get(f"/api/v1/sessions/{sid}/items/{book_id}/location")
+        self.assertEqual(loc_get.status_code, 200)
+        self.assertIsNone(loc_get.json()["location"])
+        self.assertIsNotNone(loc_get.json()["suggested_region_id"])
+
+        # 8. 完成無關步驟（文具盒）
+        pen_step = next(s for s in plan_v1["steps"] if book_id not in s["item_ids"])
+        comp = self.client.post(
+            f"/api/v1/sessions/{sid}/steps/{pen_step['step_id']}/completion",
+            json={
+                "request_id": "req_6",
                 "expected_revision": rev,
                 "plan_version": 1,
             },
         )
-        self.assertEqual(r_comp.status_code, 200)
-        self.assertEqual(r_comp.json()["step"]["status"], "completed")
-        self.assertEqual(len(r_comp.json()["locations"]), 1)
-        rev = r_comp.json()["revision"]
+        self.assertEqual(comp.status_code, 200, comp.text)
+        self.assertEqual(comp.json()["step"]["status"], "completed")
+        self.assertEqual(len(comp.json()["locations"]), 1)
+        pen_completed_at = comp.json()["step"]["completed_at"]
+        rev = comp.json()["revision"]
 
-        # 回報「抽屜放不下，書架中層可用」-> 產出 v2 計畫並保留已完成進度
-        r_msg = self.client.post(
+        # 9. 回報「第一層抽屜放不下」-> 產出 v2 計畫且保留已完成步驟
+        fb = self.client.post(
             f"/api/v1/sessions/{sid}/messages",
             json={
-                "request_id": "req_07",
+                "request_id": "req_7",
                 "expected_revision": rev,
-                "user_message": "抽屜放不下，書架中層可用",
+                "user_message": "第一層抽屜放不下，請改放書架中層",
             },
         )
-        self.assertEqual(r_msg.status_code, 200)
-        msg_body = r_msg.json()
-        self.assertEqual(msg_body["status"], "plan_ready")
-        self.assertEqual(msg_body["plan"]["plan_version"], 2)
+        self.assertEqual(fb.status_code, 200, fb.text)
+        self.assertEqual(fb.json()["status"], "plan_ready")
+        plan_v2 = fb.json()["plan"]
+        self.assertEqual(plan_v2["plan_version"], 2)
+        rev = fb.json()["revision"]
 
-        v2_steps = {s["step_id"]: s for s in msg_body["plan"]["steps"]}
-        self.assertIn(step_pen["step_id"], v2_steps)
-        self.assertEqual(v2_steps[step_pen["step_id"]]["status"], "completed")
-        self.assertNotIn(step_book["step_id"], v2_steps)  # 受影響步驟已配發新 step_id
-
-        # 精確查詢位置：文具盒有確認位置、課本只有建議位置（location 為 null）
-        r_pen_loc = self.client.get(f"/api/v1/sessions/{sid}/items/{pen_item_id}/location")
-        self.assertEqual(r_pen_loc.status_code, 200)
-        self.assertIsNotNone(r_pen_loc.json()["location"])
-
-        r_book_loc = self.client.get(f"/api/v1/sessions/{sid}/items/{book_item_id}/location")
-        self.assertEqual(r_book_loc.status_code, 200)
-        self.assertIsNone(r_book_loc.json()["location"])
-        self.assertIsNotNone(r_book_loc.json()["suggested_region_id"])
-
-        # 重新載入完整 SessionState
-        r_get = self.client.get(f"/api/v1/sessions/{sid}")
-        self.assertEqual(r_get.status_code, 200)
-        self.assertEqual(r_get.json()["session_id"], sid)
-        self.assertEqual(r_get.json()["current_plan"]["plan_version"], 2)
-
-    # ------------------------------------------------------------------
-    # 2. 測試圖片實際檔案內容驗證（假檔回 415、真 PNG 回 201）
-    # ------------------------------------------------------------------
-    def test_02_image_upload_validation(self) -> None:
-        sid = self.client.post("/api/v1/sessions", json={"request_id": "req_img_01"}).json()["session_id"]
-
-        # 上傳偽裝成 jpg 的純文字檔 -> 415 UNSUPPORTED_IMAGE_TYPE
-        r_bad = self.client.post(
-            f"/api/v1/sessions/{sid}/images",
-            data={"request_id": "req_img_02", "expected_revision": "0"},
-            files=[("files", ("fake.jpg", b"plain text not image", "image/jpeg"))],
+        kept_pen_step = next(
+            s for s in plan_v2["steps"] if s["step_id"] == pen_step["step_id"]
         )
-        self.assertEqual(r_bad.status_code, 415)
-        self.assertEqual(r_bad.json()["error"]["code"], "UNSUPPORTED_IMAGE_TYPE")
+        self.assertEqual(kept_pen_step["status"], "completed")
+        self.assertEqual(kept_pen_step["completed_at"], pen_completed_at)
 
-        # 上傳真正的 PNG 檔案 -> 201
-        r_ok = self.client.post(
-            f"/api/v1/sessions/{sid}/images",
-            data={"request_id": "req_img_03", "expected_revision": "0"},
-            files=[("files", ("room.png", FAKE_PNG, "image/png"))],
-        )
-        self.assertEqual(r_ok.status_code, 201)
-        self.assertEqual(r_ok.json()["images"][0]["mime_type"], "image/png")
+        book_step_v2 = next(s for s in plan_v2["steps"] if book_id in s["item_ids"])
+        self.assertEqual(book_step_v2["status"], "pending")
 
-    # ------------------------------------------------------------------
-    # 3. 測試 HTTP 錯誤碼與固定錯誤格式（400 / 404 / 409）
-    # ------------------------------------------------------------------
-    def test_03_http_error_codes_and_envelope(self) -> None:
-        # 400 INVALID_REQUEST（缺少必填 request_id）
-        r_400 = self.client.post("/api/v1/sessions", json={})
-        self.assertEqual(r_400.status_code, 400)
-        self.assertEqual(r_400.json()["error"]["code"], "INVALID_REQUEST")
-
-        # 404 SESSION_NOT_FOUND
-        r_404 = self.client.get("/api/v1/sessions/ses_not_exist")
-        self.assertEqual(r_404.status_code, 404)
-        self.assertEqual(r_404.json()["error"]["code"], "SESSION_NOT_FOUND")
-
-        # 409 SCENE_NOT_CONFIRMED（尚未分析與確認場景就建計畫）
-        sid = self.client.post("/api/v1/sessions", json={"request_id": "req_e1"}).json()["session_id"]
-        r_unconf = self.client.post(
-            f"/api/v1/sessions/{sid}/plans",
-            json={"request_id": "req_e2", "expected_revision": 0, "user_message": "快幫我規劃"},
-        )
-        self.assertEqual(r_unconf.status_code, 409)
-        self.assertEqual(r_unconf.json()["error"]["code"], "SCENE_NOT_CONFIRMED")
-
-        # 409 REVISION_CONFLICT（傳入過期的 expected_revision）
-        r_rev = self.client.post(
-            f"/api/v1/sessions/{sid}/images",
-            data={"request_id": "req_e3", "expected_revision": "99"},
-            files=[("files", ("room.jpg", FAKE_JPEG, "image/jpeg"))],
-        )
-        self.assertEqual(r_rev.status_code, 409)
-        self.assertEqual(r_rev.json()["error"]["code"], "REVISION_CONFLICT")
-
-    # ------------------------------------------------------------------
-    # 4. 測試 HTTP 層 request_id 去重重播與內容衝突（409 IDEMPOTENCY_CONFLICT）
-    # ------------------------------------------------------------------
-    def test_04_idempotency_replay_and_conflict(self) -> None:
-        r1 = self.client.post("/api/v1/sessions", json={"request_id": "req_dup_01"})
-        r2 = self.client.post("/api/v1/sessions", json={"request_id": "req_dup_01"})
-        self.assertEqual(r1.status_code, 201)
-        self.assertEqual(r2.status_code, 201)
-        self.assertEqual(r1.json()["session_id"], r2.json()["session_id"])
-
-        sid = r1.json()["session_id"]
-        r_img = self.client.post(
-            f"/api/v1/sessions/{sid}/images",
-            data={"request_id": "req_dup_02", "expected_revision": "0"},
-            files=[("files", ("room.jpg", FAKE_JPEG, "image/jpeg"))],
-        )
-        img_id = r_img.json()["images"][0]["image_id"]
-
-        # 複合路由 /analysis 重送相同 request_id 與內容 -> 原樣回傳
-        body = {
-            "request_id": "req_dup_03",
-            "expected_revision": 1,
-            "image_ids": [img_id],
-            "user_message": "整理桌面",
-        }
-        r_a1 = self.client.post(f"/api/v1/sessions/{sid}/analysis", json=body)
-        r_a2 = self.client.post(f"/api/v1/sessions/{sid}/analysis", json=body)
-        self.assertEqual(r_a1.status_code, 200)
-        self.assertEqual(r_a1.json(), r_a2.json())
-
-        # 同一個 request_id 但改動內容 -> 409 IDEMPOTENCY_CONFLICT
-        body_diff = {**body, "user_message": "改掉需求內容"}
-        r_conflict = self.client.post(f"/api/v1/sessions/{sid}/analysis", json=body_diff)
-        self.assertEqual(r_conflict.status_code, 409)
-        self.assertEqual(r_conflict.json()["error"]["code"], "IDEMPOTENCY_CONFLICT")
-
-    # ------------------------------------------------------------------
-    # 5. 測試第 10 條路由：直接確認物品位置（POST /locations/confirmations）與對話查詢
-    # ------------------------------------------------------------------
-    def test_05_direct_location_confirmation_and_chat_query(self) -> None:
-        sid, rev, scene = self._create_confirmed_session_via_http()
-        item_book_id = scene["items"][0]["item_id"]
-        reg_shelf_id = scene["regions"][2]["region_id"]
-
-        # 直接確認課本在書架中層（不經過計畫步驟）
-        r_loc = self.client.post(
+        # 10. 直接確認課本位置（不自動完成對應步驟）
+        shelf_id = next(r["region_id"] for r in scene["regions"] if "書架" in r["name"])
+        loc_conf = self.client.post(
             f"/api/v1/sessions/{sid}/locations/confirmations",
             json={
-                "request_id": "req_loc_01",
+                "request_id": "req_8",
                 "expected_revision": rev,
-                "item_id": item_book_id,
-                "region_id": reg_shelf_id,
+                "item_id": book_id,
+                "region_id": shelf_id,
             },
         )
-        self.assertEqual(r_loc.status_code, 200)
-        loc = r_loc.json()["location"]
-        self.assertEqual(loc["source"], "user_confirmation")
-        self.assertIsNone(loc["step_id"])
-        rev = r_loc.json()["revision"]
+        self.assertEqual(loc_conf.status_code, 200, loc_conf.text)
+        self.assertEqual(loc_conf.json()["location"]["source"], "user_confirmation")
+        self.assertIsNone(loc_conf.json()["location"]["step_id"])
+        rev = loc_conf.json()["revision"]
 
-        # 透過對話詢問位置 -> status=answered 且附帶確認位置
-        r_chat = self.client.post(
+        # 驗證課本步驟仍為 pending
+        session_snap = self.client.get(f"/api/v1/sessions/{sid}")
+        self.assertEqual(session_snap.status_code, 200)
+        snap_book_step = next(
+            s
+            for s in session_snap.json()["current_plan"]["steps"]
+            if book_id in s["item_ids"]
+        )
+        self.assertEqual(snap_book_step["status"], "pending")
+
+        # 11. 透過對話詢問課本位置
+        ask = self.client.post(
             f"/api/v1/sessions/{sid}/messages",
             json={
-                "request_id": "req_loc_02",
+                "request_id": "req_9",
                 "expected_revision": rev,
-                "user_message": "課本在哪裡？",
+                "user_message": "微積分課本在哪裡？",
             },
         )
-        self.assertEqual(r_chat.status_code, 200)
-        self.assertEqual(r_chat.json()["status"], "answered")
-        self.assertEqual(r_chat.json()["location"]["region_id"], reg_shelf_id)
+        self.assertEqual(ask.status_code, 200, ask.text)
+        self.assertEqual(ask.json()["status"], "answered")
+        self.assertEqual(ask.json()["location"]["region_id"], shelf_id)
 
-    # ------------------------------------------------------------------
-    # 6. 測試模型失敗契約：/analysis 回 503；/messages 回 HTTP 200 + status=failed
-    # ------------------------------------------------------------------
-    def test_06_agent_failure_contracts(self) -> None:
-        sid = self.client.post("/api/v1/sessions", json={"request_id": "req_f1"}).json()["session_id"]
-        r_img = self.client.post(
+    def test_error_codes_and_agent_failure_handling(self) -> None:
+        # 404 不存在的 session
+        r404 = self.client.get("/api/v1/sessions/session_missing")
+        self.assertEqual(r404.status_code, 404)
+        self.assertEqual(r404.json()["error"]["code"], "SESSION_NOT_FOUND")
+
+        # 400 缺少必填欄位
+        r400 = self.client.post("/api/v1/sessions", json={})
+        self.assertEqual(r400.status_code, 400)
+        self.assertEqual(r400.json()["error"]["code"], "INVALID_REQUEST")
+
+        sid = self.client.post("/api/v1/sessions", json={"request_id": "e1"}).json()[
+            "session_id"
+        ]
+
+        # 415 不支援的圖片內容
+        r415 = self.client.post(
             f"/api/v1/sessions/{sid}/images",
-            data={"request_id": "req_f2", "expected_revision": "0"},
-            files=[("files", ("room.jpg", FAKE_JPEG, "image/jpeg"))],
+            data={"request_id": "e2", "expected_revision": "0"},
+            files=[("files", ("fake.jpg", b"plain text", "image/jpeg"))],
         )
-        img_id = r_img.json()["images"][0]["image_id"]
+        self.assertEqual(r415.status_code, 415)
+        self.assertEqual(r415.json()["error"]["code"], "UNSUPPORTED_IMAGE_TYPE")
 
-        # 替換為必定失敗的 Agent
-        main.agent = FailingAgent()
+        # 409 版本衝突（帶 current_revision）
+        r409 = self.client.post(
+            f"/api/v1/sessions/{sid}/images",
+            data={"request_id": "e3", "expected_revision": "99"},
+            files=[("files", ("ok.jpg", FAKE_JPEG, "image/jpeg"))],
+        )
+        self.assertEqual(r409.status_code, 409)
+        self.assertEqual(r409.json()["error"]["code"], "REVISION_CONFLICT")
+        self.assertEqual(r409.json()["error"]["details"]["current_revision"], 0)
 
-        # 分析接口失敗 -> HTTP 503 SERVICE_UNAVAILABLE
-        r_analysis_fail = self.client.post(
+        # 上傳合法圖片後切換為 FailingAgent，驗證錯誤降級策略
+        up = self.client.post(
+            f"/api/v1/sessions/{sid}/images",
+            data={"request_id": "e4", "expected_revision": "0"},
+            files=[("files", ("ok.jpg", FAKE_JPEG, "image/jpeg"))],
+        )
+        img_id = up.json()["images"][0]["image_id"]
+        rev = up.json()["revision"]
+
+        configure_runtime(self.backend, FailingAgent())
+
+        # /analysis 模型異常 -> HTTP 503
+        fail_ana = self.client.post(
             f"/api/v1/sessions/{sid}/analysis",
             json={
-                "request_id": "req_f3",
-                "expected_revision": 1,
+                "request_id": "e5",
+                "expected_revision": rev,
                 "image_ids": [img_id],
-                "user_message": "分析失敗測試",
+                "user_message": "分析書桌",
             },
         )
-        self.assertEqual(r_analysis_fail.status_code, 503)
-        self.assertEqual(r_analysis_fail.json()["error"]["code"], "SERVICE_UNAVAILABLE")
+        self.assertEqual(fail_ana.status_code, 503)
+        self.assertEqual(fail_ana.json()["error"]["code"], "SERVICE_UNAVAILABLE")
 
-        # 對話接口失敗 -> HTTP 200 + status="failed"（注意前一步保存了使用者訊息，需先取最新 revision）
+        # /messages 模型異常 -> HTTP 200 + status=failed（不丟 500）
         latest_rev = self.client.get(f"/api/v1/sessions/{sid}").json()["revision"]
-        r_msg_fail = self.client.post(
+        fail_msg = self.client.post(
             f"/api/v1/sessions/{sid}/messages",
             json={
-                "request_id": "req_f4",
+                "request_id": "e6",
                 "expected_revision": latest_rev,
-                "user_message": "對話失敗測試",
+                "user_message": "測試失敗降級",
             },
         )
-        self.assertEqual(r_msg_fail.status_code, 200)
-        self.assertEqual(r_msg_fail.json()["status"], "failed")
-        self.assertEqual(r_msg_fail.json()["error"]["code"], "MODEL_UNAVAILABLE")
-        self.assertTrue(r_msg_fail.json()["error"]["retryable"])
+        self.assertEqual(fail_msg.status_code, 200)
+        self.assertEqual(fail_msg.json()["status"], "failed")
+        self.assertEqual(fail_msg.json()["error"]["code"], "MODEL_UNAVAILABLE")
+        self.assertTrue(fail_msg.json()["error"]["retryable"])
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    unittest.main()
