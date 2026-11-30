@@ -9,6 +9,7 @@ backend/main.py - Help Me Tidy FastAPI HTTP 整合層
 from typing import Any, Dict, List, Optional, Protocol
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -655,13 +656,17 @@ async def validation_error_handler(
     except Exception:
         pass
 
+    safe_errors = jsonable_encoder(exc.errors())
+    first_msg = safe_errors[0].get("msg", "") if safe_errors else ""
+    detail_msg = f"：{first_msg}" if first_msg else "。"
+
     body = HttpErrorResponse(
         request_id=req_id,
         error=Error(
             code="INVALID_REQUEST",
-            message="請求欄位缺少或格式錯誤。",
+            message=f"請求欄位缺少或格式錯誤{detail_msg}",
             retryable=False,
-            details={"errors": exc.errors()},
+            details={"errors": safe_errors},
         ),
     )
     return JSONResponse(status_code=400, content=body.model_dump(mode="json"))
