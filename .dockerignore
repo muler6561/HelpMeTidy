@@ -1,5 +1,10 @@
 *
 !requirements.txt
+!pyproject.toml
 !help_me_tidy/
 !help_me_tidy/**
+!backend/
+!backend/**
+!data/.gitkeep
 **/__pycache__
+**/*.py[cod]    
