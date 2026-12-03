@@ -383,6 +383,8 @@ def explain(S, e):
     if e.code == "REQUEST_IN_PROGRESS":
         return "⏳ 上一次操作仍在處理中，請稍候再試一次。"
     if e.http in (429, 503):
+        if not e.retryable:
+            return f"⚠️ {esc(e.code)}：{esc(e.message)}"
         w = f"約 {e.retry_after} 秒" if e.retry_after else "一小段時間"
         return f"⚠️ 服務忙碌或暫時無法使用（{esc(e.code)}）。請等待{w}後再試（會沿用原請求）。"
     if e.http == 404:
@@ -412,66 +414,25 @@ def grammar_hint(S):
             f"目前的物品：{'、'.join(its)}\n\n目前的區域：{'、'.join(rgs)}")
 
 
-NO_REQ = re.compile(r"^(沒問題|沒有|沒了|沒有特別.*|無|不用|不需要|都可以|都行|ok|好|好的|可以)[。.!！\s]*$", re.I)
-
-
-def _subseq(a, b):
-    it = iter(b)
-    return all(c in it for c in a)
-
-
-def resolve_aliases(S, text):
-    """把簡寫對應成辨識結果的完整名稱（筆電→黑色筆記型電腦、白色桌面→白色桌面區域）。
-    只在「簡寫恰好對得上一個名稱」且不與已完整寫出的名稱重疊時才替換；對不上就保持原樣。"""
-    sc = S["scene"] or {}
-    all_names = [x["name"] for x in sc.get("items", []) + sc.get("regions", [])]
-    for full in sorted(all_names, key=len, reverse=True):
-        if full in text:
-            continue
-        spans = [(m.start(), m.end()) for o in all_names if o in text for m in re.finditer(re.escape(o), text)]
-        done = False
-        for n in range(len(full) - 1, 1, -1):
-            for i in range(len(text) - n + 1):
-                w = text[i:i + n]
-                if any(i < e and i + n > st for st, e in spans):
-                    continue
-                if _subseq(w, full) and sum(_subseq(w, o) for o in all_names) == 1:
-                    text, done = text[:i] + full + text[i + n:], True
-                    break
-            if done:
-                break
-    return text
-
-
-def normalize_reply(S, text):
-    """送給後端前：「沒問題」→ 依常用勾選補成合法句；其餘做簡稱對應。"""
-    waiting, S["await_clarify"] = S.pop("await_clarify", False), False
-    if waiting and NO_REQ.match(text.strip()):
-        its = S["scene"]["items"]
-        return "，".join(f"{i['name']}{'每天用' if S['usage'].get(i['item_id']) else '很少用'}" for i in its)
-    return resolve_aliases(S, text)
-
-
 def apply_agent(S, res):
     st, p = res["status"], res.get("plan")
     if p is not None:
         S["plan"] = p
+    if st == "plan_ready":
         S["goto"] = "todo"
-    if st != "failed":
-        S["plan_started"] = True
+    S["plan_started"] = S["plan"] is not None
     msg = esc(res.get("message"))
     if st == "needs_input":
         qs = "\n".join(f"- {esc(q['text'])}" for q in res.get("questions", []))
         hint = grammar_hint(S) if any(q["text"].startswith("請釐清「") for q in res.get("questions", [])) else ""
-        S["await_clarify"] = bool(hint)
         return f"{msg}\n\n{qs}{hint}\n\n直接在下方回答即可。"
     if st == "plan_ready":
         return f"✅ 計畫已更新（v{p['plan_version']}）：{msg}\n\n步驟在右側「待辦清單」。"
     if st == "answered":
         loc = res.get("location")
         if loc:
-            return f"{msg}\n\n📍 **最後確認位置**：{names(S)(loc['region_id'])}（{esc(fmt_time(loc['confirmed_at']))}）"
-        return f"{msg}\n\n_（沒有已確認位置；文字中若出現位置，僅為建議，並非實際位置）_"
+            return f"📍 **最後確認位置**：{names(S)(loc['region_id'])}（{esc(fmt_time(loc['confirmed_at']))}）"
+        return msg
     e = res.get("error") or {}
     hint = "可再送出一次重試" if e.get("retryable") else "此錯誤不建議直接重試"
     return f"⚠️ 本輪未完成：{msg}\n\n原因：{esc(e.get('code'))}（{hint}）。已保存的進度不受影響。"
@@ -566,6 +527,12 @@ def reload_session(S):
     if not placed and saved is None:
         chat += [{"role": "user", "content": {"path": p}} for p in photos]
     S["chat"] = saved if saved is not None else chat
+    visible_replies = "\n".join(m["content"] for m in S["chat"]
+                                if m["role"] == "assistant" and isinstance(m["content"], str))
+    outstanding = [esc(q["text"]) for q in r.get("pending_questions", []) if esc(q["text"]) not in visible_replies]
+    if outstanding:
+        questions = "\n".join(f"- {text}" for text in outstanding)
+        say(S, "assistant", f"尚待確認的事項\n\n{questions}")
     first = next((m["text"] for m in msgs if m["role"] == "user"), S["requirement"])
     S["requirement"] = re.split(r"\s*【房間資料】", first)[0].strip() if first else first  # 房間資料不混入 /plans
     if missing and saved is None:
@@ -615,8 +582,6 @@ def h_chat(S, mm, room):
         check_files(files)
         if not text:
             raise Notice("請再描述一下需求（例如哪些東西太擋路、哪些要放指定位置）。")
-    elif not S["scene_confirmed"]:
-        raise Notice("請先到右側「辨識結果」檢查，並按「確認辨識並產生計畫」。")
     elif files:
         raise Notice("目前不支援在分析後增補照片；要重來請按右上角「新對話」。")
 
@@ -646,13 +611,11 @@ def h_chat(S, mm, room):
         S["usage"] = default_usage(S["scene"], room[4])
         S["orig_conf"] = confirm_ids(S["scene"])
         return scene_md(S)
-    text = normalize_reply(S, text)
-    if not S["plan_started"]:
-        msg = S["requirement"] + (f"，{text}" if text else "")
-        return apply_agent(S, call(S, "plan", "POST", f"/sessions/{S['sid']}/plans",
-                                   {"expected_revision": S["revision"], "user_message": msg}))
-    return apply_agent(S, call(S, "message", "POST", f"/sessions/{S['sid']}/messages",
-                               {"expected_revision": S["revision"], "user_message": text}))
+    result = call(S, "message", "POST", f"/sessions/{S['sid']}/messages",
+                  {"expected_revision": S["revision"], "user_message": text})
+    if result["status"] == "failed" and (result.get("error") or {}).get("retryable"):
+        S["keep_text"] = text
+    return apply_agent(S, result)
 
 
 def confirm_ids(sc):
@@ -749,19 +712,13 @@ def h_confirm(S):
         raise Notice(m or "請先分析照片。")
     if S["plan_started"]:
         raise Notice("已建立計畫，辨識不能再修改；請用對話回報調整。")
-    sc = S["scene"]
-    unk = [esc(r["name"]) for r in sc["regions"] if r["availability"] == "unknown"]
-    if unk:
-        gr.Warning("還有區域的可用狀態是「未知」")
-        raise Notice(f"⚠️ 這些區域的可用狀態還是「未知」：{'、'.join(unk)}。請到「辨識結果」改選「可用」或「不可用」。")
-    bad = [esc(x["name"]) for x in sc["regions"] + sc["items"] if x["needs_confirmation"]]
-    if bad:
-        gr.Warning(f"還有 {len(bad)} 項沒勾「已確認」")
-        raise Notice(f"⚠️ 還有 {len(bad)} 項沒勾「已確認」：{'、'.join(bad)}。請全部檢查並勾選後才能繼續（沒勾的項目下方有紅字提醒）。")
-    r = call(S, "confirm", "PUT", f"/sessions/{S['sid']}/scene/confirmation",
-             {"expected_revision": S["revision"], "scene": clean_questions(S["scene"])})
-    S["scene"], S["scene_confirmed"] = r["scene"], True
-    say(S, "assistant", "✅ 辨識已確認，正在產生計畫…")
+    if not S["scene_confirmed"]:
+        pending = sum(x["needs_confirmation"] for x in S["scene"]["items"] + S["scene"]["regions"])
+        r = call(S, "confirm", "PUT", f"/sessions/{S['sid']}/scene/confirmation",
+                 {"expected_revision": S["revision"], "scene": clean_questions(S["scene"])})
+        S["scene"], S["scene_confirmed"] = r["scene"], True
+        notice = f"（有 {pending} 項待確認，可在對話中補充）" if pending else ""
+        say(S, "assistant", f"✅ 辨識已送出{notice}，正在產生計畫…")
     msg = "，".join(x for x in (S["requirement"].strip(), usage_text(S)) if x)
     return apply_agent(S, call(S, "plan", "POST", f"/sessions/{S['sid']}/plans",
                                {"expected_revision": S["revision"], "user_message": msg}))

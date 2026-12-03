@@ -40,6 +40,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Help Me Tidy 環境檢查與照片分析")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check", help="離線檢查套件及設定，不呼叫 API")
+    agent_demo = commands.add_parser("agent-demo", help="第六步：計算機位置工具迴圈展示")
+    agent_demo.add_argument("--live", action="store_true", help="使用 Gemini API，可能產生費用；預設離線")
+    commands.add_parser("feedback-demo", help="第七步：離線展示課本放不下的回饋修正")
     analyze = commands.add_parser("analyze", help="傳送一張照片至 Gemini API")
     analyze.add_argument("image", type=Path)
     analyze.add_argument("--prompt", default="請用繁體中文列出照片中可見的物品與區域，描述它們的位置。")
@@ -53,6 +56,16 @@ def main() -> int:
     plan.add_argument("--message", required=True)
     plan.add_argument("--output", type=Path, help="保存本地結果至新檔，不覆寫")
     args = parser.parse_args()
+    if args.command == "feedback-demo":
+        from .demo import run_feedback_demo
+        data = run_feedback_demo()
+        emit_result(data, None)
+        return 0 if data['result']['status'] == 'plan_ready' else 1
+    if args.command == "agent-demo" and not args.live:
+        from .demo import DemoClient, run_demo
+        data = run_demo(DemoClient(), 'offline-demo')
+        emit_result(data, None)
+        return 1 if data['result']['status'] == 'failed' else 0
     if args.command == "plan":
         try:
             scene = read_scene(args.scene)
@@ -108,6 +121,14 @@ def main() -> int:
     if not key:
         print("缺少 GEMINI_API_KEY：請填入本機 .env，不要將金鑰貼到對話或提交 Git。", file=sys.stderr)
         return 2
+    if args.command == "agent-demo":
+        from .demo import run_demo
+        with genai.Client(api_key=key, vertexai=False, http_options=types.HttpOptions(
+            timeout=settings.timeout_ms, retry_options=types.HttpRetryOptions(attempts=1),
+        )) as client:
+            data = run_demo(client, settings.model, model_timeout_ms=settings.timeout_ms)
+        emit_result(data, None)
+        return 1 if data['result']['status'] == 'failed' else 0
     try:
         if args.image.stat().st_size > 10 * 1024 * 1024:
             raise ValueError("圖片超過 10 MiB。")

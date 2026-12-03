@@ -1,10 +1,10 @@
 # Help Me Tidy — 結構化辨識與第一版收納計畫
 
-第五步已加入五個可離線直接呼叫的工具、記憶體儲存、計畫驗證、重複寫入防護，以及使用者明確確認位置／完成步驟的入口。操作範例及後端 adapter 契約見 [TOOLS_API.md](TOOLS_API.md)。正式資料庫、HTTP 串接與組員 C 的確認仍待完成。
+CLI 可離線執行工具並驗證計畫。FastAPI 已將 Gemini 與 SQLite 接入照片辨識、規劃和對話，Gradio 提供使用者介面。啟動方式見 [本機前後端與 Gemini](#本機前後端與-gemini)。工具契約見 [TOOLS_API.md](TOOLS_API.md)。
 
 以 Docker 執行 Python CLI，透過 Google AI Studio 的 Gemini Developer API 分析照片。
 Docker 只承載程式與套件，模型在 Google 雲端執行，不需要本機 GPU。
-已實作 SceneAnalysis、結構化照片分析、離線確認、需求解析及第一版收納計畫；尚未實作前後端 HTTP 接口或 Agent 迴圈。
+已實作 SceneAnalysis、結構化照片分析、離線確認、需求解析、第一版收納計畫、Agent 工具迴圈與回饋修正。
 
 ## 模型設定
 
@@ -66,7 +66,7 @@ python -m venv .venv
 
 SDK 參考：[Google Gen AI Python SDK](https://googleapis.github.io/python-genai/)。
 
-## 第三步：辨識、修正及確認
+## 第三關：辨識、修正及確認
 
 依 [Gemini 結構化輸出文件](https://ai.google.dev/gemini-api/docs/structured-output)，使用 JSON Schema 要求結構化回應，再以 Pydantic 驗證欄位、唯一 ID 與引用。模型只提供暫時 ID；程式透過可注入的 allocator 配發正式物品、區域與問題 ID。
 
@@ -136,6 +136,88 @@ if result.plan is not None:
     assert validate_plan(scene, requirements, result.plan) == []
 ```
 
-這是無儲存副作用的 `PlanningResult`，不是後端 HTTP `AgentResult`。本地 `plan_ready` 只表示計畫通過檢查，尚未寫入 session；正式 AgentResult 的 plan_ready 仍須第五步 save_plan 成功後才能回傳。`Requirements` 比接口草案增加完整 `source_text`，整合層需保留此欄位。此階段只建立版本 1，ID 由可注入 allocator 配發；保存／載入 JSON 保留 ID，重新呼叫 create_plan 是全新第一版，不能用於更新既有計畫。重規劃與進度沿用留待第七步。
+這是無儲存副作用的 `PlanningResult`，不是後端 HTTP `AgentResult`。本地 `plan_ready` 只表示計畫通過檢查，尚未寫入 session；正式 AgentResult 的 plan_ready 仍須儲存成功後才能回傳。`Requirements` 比接口草案增加完整 `source_text`，整合層需保留此欄位。此階段只建立版本 1，ID 由可注入 allocator 配發；保存／載入 JSON 保留 ID。既有計畫的修正透過第七步的 `Agent.handle_message` 執行。
 
 驗收（2026-11-23）：共 20 項離線測試通過，其中 11 項為第四步新增測試，涵蓋固定案例、衝突、偏好、未知資訊、引用與步驟檢查、ID 保存及 CLI 不覆寫。尚未執行第四步 Docker 驗收；不涉及真實模型 API 的語意驗收。
+
+## 第六步：Agent 工具執行迴圈
+
+`help_me_tidy.agent.Agent` 每次重新載入 session，將狀態、訊息與五個工具的 JSON Schema 交給 Gemini，依序執行工具並回傳結果，直到收到可驗證的最終答案。執行器配發寫入 operation_id、注入 session_id 與最新 revision；模型不能選擇其他 session、直接執行程式或呼叫使用者完成／位置確認接口。
+
+不使用金鑰的展示（模型回應為固定替身，儲存與查詢工具實際執行）：
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -m help_me_tidy agent-demo
+```
+
+使用現有 `.env` 設定執行真實 Gemini 工具呼叫（會傳送合成的計算機位置資料並消耗 API 用量）：
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -m help_me_tidy agent-demo --live
+docker compose build
+docker compose run --rm agent agent-demo --live
+```
+
+展示會建立記憶體 session，以可信入口加入一筆**模擬使用者確認**，再詢問「計算機在哪裡」。輸出的 `mode` 區分離線與真實 API；`trace` 應包含 `lookup_item_location`、呼叫 ID、結果摘要與耗時，`result.location` 應為 `region_right`。每次展示建立新資料，不保存到正式資料庫。
+
+後端可使用現有 `Tools` adapter 與 Gemini client：
+
+```python
+from help_me_tidy.agent import Agent
+from help_me_tidy.tools import Tools
+
+agent = Agent(Tools(backend), client, model=model_name)
+trace = []
+result = agent.handle_message(session_id, "計算機在哪裡", trace=trace)
+payload = result.model_dump(mode="json")
+```
+
+`AgentResult` 對應前端文件的四種狀態；request_id 可由呼叫端提供，未提供則配發 UUID。模型僅提出狀態、文字、問題與查詢物品 ID；session、revision、計畫及位置均由執行器取自工具結果。`plan_ready` 必須本輪成功保存計畫。位置回答必須有本輪查詢證據，並由程式產生已確認／僅建議／無紀錄的文字；常見中文位置問句另有直接回答攔截，其他問法仍仰賴模型正確選擇查詢意圖。
+
+依 [Google Gen AI Python SDK 文件](https://googleapis.github.io/python-genai/#function-calling) 關閉自動工具執行，手動回傳 `FunctionResponse`。保留完整 model Content（含 thought signature），供應商提供的呼叫 ID 原樣送回；沒有 ID 時保留 null，依順序及名稱對應。一般日誌不含金鑰、工具參數、原始 SDK 例外或完整位置資料。
+
+呼叫端須序列化同一 session 的互動，負責訊息／pending_questions 持久化及整個 request_id 的去重；本模組只有既有工具層的操作去重，不能把相同 request_id 重跑整個模型流程當作 HTTP 冪等保證。狀態儲存仍為第五步的記憶體 adapter。
+
+驗收（2026-11-24）：新增 14 項 Agent 測試，連同既有測試共 44 項離線測試通過，包含 SDK 對話保留、工具 ID、依序寫入、查無物品、拒絕位置猜測與未註冊工具。Docker 執行尚未驗收。
+
+真實 API 驗收紀錄：Gemini 曾成功產生 `lookup_item_location` 呼叫並完成本地查詢；後續請求發現服務只接受 `user`／`model` 訊息角色，已依安裝的 SDK 2.33.0 實作將 FunctionResponse 的角色修正為 `user`，並加入測試斷言。修正後重測遇到服務 HTTP 504，尚未取得完整的真實 `answered` 結果；待服務恢復後重跑 `agent-demo --live`。以上不視為完整線上驗收通過。
+
+## 第七步 回饋修正與執行上限
+
+執行離線展示查看修正前後的計畫、區域可用狀態與工具紀錄。
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 -m help_me_tidy feedback-demo
+```
+
+`Agent.handle_message` 支援明確的「放不下」或「放不進」回饋，例如「第一層抽屜放不下課本，書架中層可用」。原配置只對應一個物品時，可以省略物品名稱。指涉不唯一、資訊不足或條件衝突時，會回傳 `needs_input` 並保留目前計畫。後續可用完整回饋補上區域或物品名稱。
+
+成功時，儲存層在同一筆交易更新課本的禁放區域和書架中層的可用狀態，驗證並儲存第 2 版。課本改到書架中層，容量仍待確認。計算機已完成步驟的 ID、狀態、完成時間和確認位置全部沿用。
+
+- 每則訊息上限為 6 次模型呼叫、10 次工具執行、120 秒。模型重試算入呼叫次數，初始化與錯誤復查算入工具次數。
+- 暫時性的模型服務或連線錯誤最多重試 2 次，依序退避 1 秒、2 秒。限流採用服務端要求的等待時間與退避時間中較長者。剩餘時間不足時回傳 `RATE_LIMITED` 與 `retry_after_seconds`。金鑰、權限及請求設定錯誤直接停止。
+- 輸出格式與計畫驗證合用 2 次模型修正額度。相同工具和參數在 session revision 未變時再次出現，回傳 `NO_PROGRESS`。
+- Gemini 每次請求的逾時取剩餘總時間與 `model_timeout_ms` 較小者。SDK 重試設定為 `attempts=1`。同步 SDK 呼叫若在截止後才回傳，執行器會捨棄結果。儲存交易也必須遵守截止時間，adapter 接法見 [工具接口](TOOLS_API.md)。
+- 寫入使用穩定的 operation ID。寫入結果不明時，只在剩餘預算內重新讀取狀態。若當輪無法復查，回覆提示重新載入工作階段即可取得已保存的進度。
+
+本步驗收使用記憶體 adapter 與本機 CLI。62 項離線測試通過，其中限流測試使用安裝的 Gemini SDK 和模擬 HTTP 傳輸。
+
+## 本機前後端與 Gemini
+
+在專案根目錄安裝 CLI、FastAPI 和 Gradio 套件，並在本機 `.env` 設定 `GEMINI_API_KEY`。
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt -r '.\前端初版\requirements-dev.txt'
+.\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+```
+
+在另一個 PowerShell 視窗，從專案根目錄啟動前端。
+
+```powershell
+$env:TIDY_API_BASE = 'http://127.0.0.1:8000/api/v1'
+.\.venv\Scripts\python.exe '.\前端初版\app.py'
+```
+
+打開 [Gradio](http://127.0.0.1:7860/)，上傳 1–5 張照片並填寫整理需求。照片分析會把本次選取的照片和房間文字交給 Gemini。確認辨識後，首次規劃及後續訊息也會呼叫 Gemini。它可以依 SQLite 的查詢結果回答位置，或提出收納條件交由後端驗證與保存。
+
+回覆會記錄在本機 SQLite。Uvicorn 日誌中的 `gemini_request` 事件可依 `request_id` 追蹤模型呼叫、延遲、錯誤和 token 用量。網頁 API 測試可用 `python -m unittest discover -s backend -t .` 執行，這批測試使用模擬模型回應。

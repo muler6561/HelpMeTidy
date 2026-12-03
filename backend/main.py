@@ -3,7 +3,7 @@ backend/main.py - Help Me Tidy FastAPI HTTP 整合層
 實作 FRONTEND_API.md 定義的 10 條 /api/v1 路由，底層串接：
 - backend.storage.SQLiteBackend（正式 SQLite 儲存與 ToolBackend Adapter）
 - help_me_tidy.tools.Tools / UserActions（組員 B 的工具與驗證契約）
-- 可抽換的 Agent 模組（目前預設為符合驗證規則的 MockAgent，待組員 B 完成第 6-7 步後替換）
+- Gemini Agent 模組用於照片分析、初次規劃與對話
 """
 
 from typing import Any, Dict, List, Optional, Protocol
@@ -13,9 +13,8 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from help_me_tidy.scene import Question
-
 from help_me_tidy.scene import Question, SceneAnalysis, allocate_id
+from help_me_tidy.execution import RunStopped
 from help_me_tidy.tools import Plan, Requirements, ToolContext, Tools, UserActions
 
 from backend.schemas import (
@@ -119,6 +118,8 @@ class AgentModuleProtocol(Protocol):
         images: List[ImageRef],
         image_bytes_map: Dict[str, bytes],
         user_message: str,
+        *,
+        request_id: str | None = None,
     ) -> SceneAnalysis: ...
 
     def create_plan(
@@ -155,6 +156,8 @@ class MockAgent:
         images: List[ImageRef],
         image_bytes_map: Dict[str, bytes],
         user_message: str,
+        *,
+        request_id: str | None = None,
     ) -> SceneAnalysis:
         reg_desk = allocate_id("region")
         reg_drawer = allocate_id("region")
@@ -626,13 +629,6 @@ tools = Tools(backend)
 user_actions = UserActions(backend)
 agent: AgentModuleProtocol = HybridAgent()
 
-"""
-backend = SQLiteBackend()
-tools = Tools(backend)
-user_actions = UserActions(backend)
-agent: AgentModuleProtocol = MockAgent()
-"""
-
 def configure_runtime(
     new_backend: SQLiteBackend, new_agent: Optional[AgentModuleProtocol] = None
 ) -> None:
@@ -758,7 +754,11 @@ def analyze_scene(sid: str, req: AnalyzeSceneRequest) -> Any:
         state = state_res["data"]
         rev = state_res["revision"]
 
-        if rev != req.expected_revision:
+        resumed = rev == req.expected_revision + 1 and any(
+            m.get("request_id") == req.request_id and m.get("role") == "user"
+            and m.get("text") == req.user_message for m in state["messages"]
+        )
+        if rev != req.expected_revision and not resumed:
             raise ApiError(
                 409,
                 "REVISION_CONFLICT",
@@ -774,6 +774,8 @@ def analyze_scene(sid: str, req: AnalyzeSceneRequest) -> Any:
                 request_id=req.request_id,
             )
 
+        if len(set(req.image_ids)) != len(req.image_ids):
+            raise ApiError(422, "INVALID_REFERENCE", "分析使用的圖片 ID 不可重複。", request_id=req.request_id)
         # 驗證所有 image_ids 皆屬於本 session
         img_map = {img["image_id"]: ImageRef.model_validate(img) for img in state["images"]}
         selected_refs: List[ImageRef] = []
@@ -799,25 +801,25 @@ def analyze_scene(sid: str, req: AnalyzeSceneRequest) -> Any:
             image_bytes_map[img_id] = raw
 
         # 先保存使用者輸入文字
-        msg_res = backend.append_message(
-            ToolContext(
-                session_id=sid,
-                operation_id=f"{req.request_id}:user_msg",
-                expected_revision=rev,
-            ),
-            MessageRole.USER,
-            req.user_message,
-            req.request_id,
-        )
-        if not msg_res["ok"]:
-            _raise_from_tool_result(msg_res, req.request_id)
-        rev = msg_res["revision"]
+        if not resumed:
+            msg_res = backend.append_message(
+                ToolContext(session_id=sid, operation_id=f"{req.request_id}:user_msg", expected_revision=rev),
+                MessageRole.USER, req.user_message, req.request_id,
+            )
+            if not msg_res["ok"]:
+                _raise_from_tool_result(msg_res, req.request_id)
+            rev = msg_res["revision"]
 
         # 呼叫 Agent 分析照片（分析接口模型失敗依規格回 HTTP 503）
         try:
             analyzed_scene = agent.analyze_scene(
-                sid, selected_refs, image_bytes_map, req.user_message
+                sid, selected_refs, image_bytes_map, req.user_message, request_id=req.request_id
             )
+        except RunStopped as exc:
+            raise ApiError(
+                503, "SERVICE_UNAVAILABLE" if exc.retryable else exc.code, str(exc),
+                request_id=req.request_id, retryable=exc.retryable, details=exc.details,
+            ) from None
         except Exception:
             raise ApiError(
                 503,
@@ -848,6 +850,9 @@ def analyze_scene(sid: str, req: AnalyzeSceneRequest) -> Any:
             req.request_id, payload_hash, 200, response.model_dump(mode="json")
         )
         return response
+    except ApiError as exc:
+        backend.abort_http_request(req.request_id, retain_for_retry=exc.error.retryable)
+        raise
     except Exception:
         backend.abort_http_request(req.request_id)
         raise
@@ -1067,16 +1072,17 @@ def _persist_agent_turn(
     if reply_res["ok"]:
         latest_rev = reply_res["revision"]
 
-    q_res = backend.set_pending_questions(
-        ToolContext(
-            session_id=session_id,
-            operation_id=f"{request_id}:pending_q",
-            expected_revision=latest_rev,
-        ),
-        result.questions,
-    )
-    if q_res["ok"]:
-        latest_rev = q_res["revision"]
+    if result.status in (AgentStatus.NEEDS_INPUT, AgentStatus.PLAN_READY):
+        q_res = backend.set_pending_questions(
+            ToolContext(
+                session_id=session_id,
+                operation_id=f"{request_id}:pending_q",
+                expected_revision=latest_rev,
+            ),
+            result.questions,
+        )
+        if q_res["ok"]:
+            latest_rev = q_res["revision"]
 
     return result.model_copy(update={"revision": latest_rev})
 
