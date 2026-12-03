@@ -6,6 +6,7 @@ backend/main.py - Help Me Tidy FastAPI HTTP 整合層
 - 可抽換的 Agent 模組（目前預設為符合驗證規則的 MockAgent，待組員 B 完成第 6-7 步後替換）
 """
 
+import traceback
 from typing import Any, Dict, List, Optional, Protocol
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
@@ -13,8 +14,6 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from help_me_tidy.scene import Question
-
 from help_me_tidy.scene import Question, SceneAnalysis, allocate_id
 from help_me_tidy.tools import Plan, Requirements, ToolContext, Tools, UserActions
 
@@ -633,6 +632,7 @@ user_actions = UserActions(backend)
 agent: AgentModuleProtocol = MockAgent()
 """
 
+
 def configure_runtime(
     new_backend: SQLiteBackend, new_agent: Optional[AgentModuleProtocol] = None
 ) -> None:
@@ -818,7 +818,9 @@ def analyze_scene(sid: str, req: AnalyzeSceneRequest) -> Any:
             analyzed_scene = agent.analyze_scene(
                 sid, selected_refs, image_bytes_map, req.user_message
             )
-        except Exception:
+        except Exception as exc:
+            print(f"[analyze_scene 失敗] {type(exc).__name__}: {exc}")
+            traceback.print_exc()
             raise ApiError(
                 503,
                 "SERVICE_UNAVAILABLE",
@@ -939,7 +941,9 @@ def create_plan(sid: str, req: CreatePlanRequest) -> Any:
         # 進入 Agent 執行：可預期失敗依規格回 HTTP 200 + status=failed
         try:
             result = agent.create_plan(tools, sid, req.request_id, rev, req.user_message)
-        except Exception:
+        except Exception as exc:
+            print(f"[create_plan 失敗] {type(exc).__name__}: {exc}")
+            traceback.print_exc()
             latest_rev = tools.get_session_state(ToolContext(session_id=sid))["revision"]
             result = AgentResult(
                 request_id=req.request_id,
@@ -1019,7 +1023,9 @@ def send_message(sid: str, req: SendMessageRequest) -> Any:
             result = agent.handle_message(
                 tools, sid, req.request_id, rev, req.user_message
             )
-        except Exception:
+        except Exception as exc:
+            print(f"[send_message 失敗] {type(exc).__name__}: {exc}")
+            traceback.print_exc()
             latest_rev = tools.get_session_state(ToolContext(session_id=sid))["revision"]
             result = AgentResult(
                 request_id=req.request_id,
