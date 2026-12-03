@@ -7,7 +7,6 @@ request_id 規則：
 """
 import hashlib
 import json
-import mimetypes
 import os
 import uuid
 from contextlib import ExitStack
@@ -15,6 +14,7 @@ from contextlib import ExitStack
 import requests
 
 BASE = os.getenv("TIDY_API_BASE", "http://127.0.0.1:8000/api/v1")
+MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 TIMEOUT = 130  # Agent 上限 120 秒，多留緩衝
 
 # 這些情況不丟棄 request_id（結果未知或應原樣重試）
@@ -41,7 +41,7 @@ def call(S, op, method, path, body=None, files=None):
         if files:
             with ExitStack() as stack:
                 parts = [("files", (os.path.basename(f), stack.enter_context(open(f, "rb")),
-                                    mimetypes.guess_type(f)[0] or "application/octet-stream"))
+                                    MIME.get(os.path.splitext(f)[1].lower(), "application/octet-stream")))
                          for f in files]
                 r = requests.post(url, data={k: str(v) for k, v in payload.items()},
                                   files=parts, timeout=TIMEOUT)

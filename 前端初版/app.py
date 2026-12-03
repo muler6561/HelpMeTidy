@@ -1,6 +1,7 @@
 """Help Me Tidy 前端（Gradio 6）：對話式介面。
 執行：TIDY_API_BASE=http://127.0.0.1:8000/api/v1 python app.py
 """
+import hashlib
 import html
 import json
 import math
@@ -9,6 +10,7 @@ import random
 import re
 import shutil
 import time
+from datetime import datetime, timedelta, timezone
 
 import gradio as gr
 from PIL import Image
@@ -29,6 +31,7 @@ NOT_ROOM_MSG = ("🤔 這張照片看起來不是房間或收納空間，我沒�
                 "盡量拍到整面、光線充足。")
 
 HEAD = """
+<style>@media (min-width: 900px) {html, body {height: 100vh !important; overflow: hidden !important;}}</style>
 <meta name="google" content="notranslate">
 <script>
 document.documentElement.lang = "zh-TW";
@@ -123,40 +126,81 @@ document.documentElement.setAttribute("translate", "no");
 """
 
 CSS = """
-:root {--bg:#faf9f5; --ink:#2b2a27; --muted:#7a766d; --accent:#c96442; --line:#e8e5dc;}
+:root {--bg:#faf9f5; --ink:#2b2a27; --muted:#7a766d; --accent:#c96442; --line:#e8e5dc;
+       --card:#ffffff; --field:#f4f2ec; --side:#f3f1ea; --cur:#ece9df; --shadow:rgba(60,50,30,.07);}
+/*DARK*/
 body, .gradio-container {background: var(--bg) !important; color: var(--ink);}
 html, body, gradio-app {background: var(--bg) !important;}
 .gradio-container {max-width: none !important; width: 100% !important; padding: 0 24px !important;}
 .gradio-container .main, .gradio-container .contain {max-width: none !important;}
-#chat-col .form {background: transparent !important; border: none !important; box-shadow: none !important; padding: 0 !important;}
+/* 對話區：輸入框固定在底部、不跟著附件預覽跑位；外層一律透明，去掉方形色塊 */
+#chat-col, #chat-col > .form, #chat-col .form, #chat-col .block, #chat-col .wrapper, #chat-col .full-container {
+  background: transparent !important; border: none !important; box-shadow: none !important;}
+#chat-col .form {padding: 0 !important;}
+#mm-box {position: relative !important; inset: auto !important; transform: none !important; flex: none !important;
+         border-radius: 26px !important; border: 1px solid var(--line) !important; background: var(--card) !important;
+         box-shadow: 0 2px 18px var(--shadow) !important; color: var(--ink) !important;}
+#mm-box::before {content: ""; position: absolute; left: 12px; right: 12px; top: -30px; height: 30px; pointer-events: none;
+                 background: linear-gradient(to bottom, transparent, var(--bg));}
+#mm-box textarea, #mm-box .full-container, #mm-box .upload-button {background: transparent !important; color: var(--ink) !important;}
+#mm-box .thumbnails, #mm-box .thumbnail-item {position: static !important;}
 .hist-row {gap: 4px !important; flex-wrap: nowrap !important;}
 .hist-row button {text-align: left; justify-content: flex-start; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;}
-.hist-cur {background: #ece9df !important; font-weight: 600;}
+.hist-cur {background: var(--cur) !important; font-weight: 600;}
 footer {display: none !important;}
 #hdr h1 {font-weight: 500; font-size: 1.45rem; margin: 6px 0 0;}
-#chat {border: none !important; background: transparent !important; box-shadow: none !important;}
+#chat, #chat .bubble-wrap, #chat .wrapper, #chat .message-wrap {border: none !important; background: transparent !important; box-shadow: none !important;}
+#chat .bot, #chat .message.bot {background: var(--card) !important; color: var(--ink) !important; border-color: var(--line) !important;}
+#chat .user, #chat .message.user {color: var(--ink) !important;}
 #chat .placeholder-content, #chat .placeholder {text-align: center;}
-#mm-box {border-radius: 26px !important; border: 1px solid var(--line) !important; background: #fff !important;
-         box-shadow: 0 2px 18px rgba(60,50,30,.07) !important;}
-#panel {background: #fff; border: 1px solid var(--line); border-radius: 22px; padding: 10px 18px 18px;}
+#panel {background: var(--card); border: 1px solid var(--line); border-radius: 22px; padding: 10px 18px 18px;}
 #panel button[role="tab"] {font-weight: 500;}
+#panel .block, #panel .form {background: transparent !important;}
+#panel input:not([type=checkbox]):not([type=radio]), #panel textarea, #panel select, #panel .wrap-inner, #panel ul.options {background: var(--field) !important; color: var(--ink) !important;}
+#panel ul.options li {color: var(--ink) !important;}
+#panel ul.options li:hover, #panel ul.options li.selected {background: var(--cur) !important;}
+#panel label span, #panel .prose, #panel .prose * {color: var(--ink);}
+#panel table, #panel th, #panel td {border-color: var(--line) !important; background: transparent !important; color: var(--ink) !important;}
+#panel th {background: var(--field) !important;}
+#panel td, #panel th {word-break: keep-all; overflow-wrap: anywhere; min-width: 3.2em;}
 #todo .wrap {display: flex; flex-direction: column; gap: 8px;}
-#todo label {width: 100%; background: var(--bg); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px;}
+#todo label {width: 100%; background: var(--field); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; color: var(--ink);}
+/* 修改欄位時不要閃出「queue 0.1s」進度遮罩 */
+#panel .wrap.default, #panel .wrap.translucent, #panel .progress-text, #panel .eta-bar {display: none !important;}
+#panel .pending, #panel .generating {opacity: 1 !important;}
 #help-btn {position: fixed; right: 26px; bottom: 26px; z-index: 50; width: 44px !important; min-width: 44px !important;
            height: 44px; border-radius: 50% !important; padding: 0 !important; font-size: 1.1rem;
-           background: #fff !important; color: var(--accent) !important; border: 1px solid var(--line) !important;
+           background: var(--card) !important; color: var(--accent) !important; border: 1px solid var(--line) !important;
            box-shadow: 0 2px 12px rgba(0,0,0,.12);}
 .tt-spot {position: fixed; z-index: 9998; border: 3px solid #c96442; border-radius: 16px; pointer-events: none;
           box-shadow: 0 0 0 9999px rgba(30,28,24,.55); transition: all .2s;}
-.tt-card {position: fixed; z-index: 9999; width: 320px; background: #fff; border-radius: 16px; padding: 16px 18px;
-          box-shadow: 0 8px 32px rgba(0,0,0,.28); font-size: 14px; line-height: 1.55; color: #2b2a27;}
-.tt-step {font-size: 12px; color: #9a958a; margin-bottom: 2px;}
+.tt-card {position: fixed; z-index: 9999; width: 320px; background: var(--card); border-radius: 16px; padding: 16px 18px;
+          box-shadow: 0 8px 32px rgba(0,0,0,.28); font-size: 14px; line-height: 1.55; color: var(--ink);}
+.tt-step {font-size: 12px; color: var(--muted); margin-bottom: 2px;}
 .tt-title {font-size: 16px; font-weight: 600; margin-bottom: 6px;}
 .tt-actions {display: flex; gap: 8px; margin-top: 14px; align-items: center;}
-.tt-card button {border: 1px solid #e8e5dc; background: #fff; border-radius: 10px; padding: 6px 14px; cursor: pointer;}
+.tt-card button {border: 1px solid var(--line); background: var(--card); color: var(--ink); border-radius: 10px; padding: 6px 14px; cursor: pointer;}
 .tt-card .tt-next {background: #c96442; color: #fff; border-color: #c96442;}
-.tt-card .tt-skip {border: none; color: #9a958a;}
+.tt-card .tt-skip {border: none; color: var(--muted);}
+@media (min-width: 900px) {
+  .gradio-container {height: 100vh !important; overflow: hidden !important;}
+  #main-row {display: grid !important; grid-template-columns: minmax(0, 6fr) minmax(0, 5fr); gap: 16px;
+             grid-template-rows: minmax(0, 1fr); height: calc(100vh - 32px); flex-wrap: nowrap !important; align-items: stretch;}
+  #chat-col {display: grid !important; grid-template-rows: minmax(0, 1fr) auto; gap: 12px; height: 100%;
+             min-width: 0 !important; max-width: none !important;}
+  #chat {height: 100% !important; min-height: 0 !important;}
+  #panel {height: 100%; overflow-y: auto; min-width: 0 !important; max-width: none !important;}
+}
+/* 辨識結果每列太窄時換行，不要出現水平捲軸 */
+#panel .row {flex-wrap: wrap !important; overflow-x: hidden !important;}
+#panel .row > * {min-width: 110px !important;}
 """
+DARK_VARS = """--bg:#1a1a1a; --ink:#ececec; --muted:#9e9e9e; --line:#333333; --card:#242424; --field:#2c2c2c;
+  --side:#141414; --cur:#2f2f2f; --shadow:rgba(0,0,0,.45); color-scheme: dark;"""
+CSS = CSS.replace("/*DARK*/", "@media (prefers-color-scheme: dark) {:root {" + DARK_VARS + "}}\n"
+                  ".dark, .dark body, .dark .gradio-container {" + DARK_VARS + "}\n"
+                  ".dark .sidebar, .dark [class*='sidebar'] {background: var(--side) !important;}\n"
+                  "@media (prefers-color-scheme: dark) {.sidebar, [class*='sidebar'] {background: var(--side) !important;}}")
 
 
 # 動態欄位被重繪前，先讓目前聚焦的欄位失焦，避免瀏覽器對已移除的欄位送出事件
@@ -202,6 +246,20 @@ def names(S):
         for x in (S["scene"] or {}).get(kind + "s", []):
             d[x[kind + "_id"]] = x.get("name") or x[kind + "_id"]
     return lambda i: esc(d.get(i, i))
+
+
+TW = timezone(timedelta(hours=8))  # 台灣時間 UTC+8（無日光節約）
+
+
+def fmt_time(t):
+    """一律顯示台灣時間；後端若回傳不含時區的時間，視為 UTC。"""
+    try:
+        d = datetime.fromisoformat(str(t).replace("Z", "+00:00"))
+    except ValueError:
+        return str(t)
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.astimezone(TW).strftime("%m/%d %H:%M")
 
 
 def fmt(v):
@@ -254,6 +312,10 @@ def plan_info_md(S):
     return "\n".join(out)
 
 
+def zh_reason(t):
+    return str(t or "").replace("daily", "每天用").replace("rarely", "很少用")
+
+
 def plan_table_md(S):
     p = S["plan"]
     if not p:
@@ -261,7 +323,7 @@ def plan_table_md(S):
     n = names(S)
     out = ["| 物品 | 放到 | 理由 | 容量 |", "|---|---|---|---|"]
     for a in p["assignments"]:
-        out.append(f"| {n(a['item_id'])} | {n(a['region_id'])} | {esc(a.get('reason'))} | "
+        out.append(f"| {n(a['item_id'])} | {n(a['region_id'])} | {esc(zh_reason(a.get('reason')))} | "
                    f"{FIT.get(a.get('fit_status'), esc(a.get('fit_status')))} |")
     return "\n".join(out)
 
@@ -327,9 +389,67 @@ def explain(S, e):
         return f"⚠️ 找不到資源（{esc(e.code)}）：{esc(e.message)}"
     if e.http in (413, 415):
         return f"⚠️ 圖片無法使用（{esc(e.code)}）：{esc(e.message)}請重新選擇 1–5 張 10 MiB 以內的 JPEG／PNG。"
+    if e.code in ("INVALID_SCENE", "INVALID_REFERENCE", "INVALID_REQUEST"):
+        m = e.message or ""
+        if "未知可用狀態" in m:
+            return "⚠️ 有區域的可用狀態還是「未知」。請到「辨識結果」把它改成「可用」或「不可用」，再勾「已確認」。"
+        if "必須有相關問題" in m:
+            return "⚠️ 有項目被取消了「已確認」。請把辨識結果裡所有項目都勾選為「已確認」後再送出。"
+        return f"⚠️ 辨識資料有問題，請回「辨識結果」檢查標紅字的項目。（{esc(m)}）"
     if e.code == "IDEMPOTENCY_CONFLICT":
         return "⚠️ 請求識別碼衝突（前端邏輯錯誤），請重新整理頁面。"
     return f"⚠️ {esc(e.code)}：{esc(e.message)}"
+
+
+def grammar_hint(S):
+    sc = S["scene"] or {}
+    its = [esc(i["name"]) for i in sc.get("items", [])]
+    rgs = [esc(r["name"]) for r in sc.get("regions", [])]
+    a = its[0] if its else "物品"
+    r1 = rgs[0] if rgs else "區域"
+    return (f"\n\n💡 用自己的話說就好，名稱簡寫我會幫你對應（例如「{a}不要放{r1}」、「{a}每天用」）。"
+            "如果沒有特別要求，回「沒問題」就會照你勾選的「常用」繼續。\n\n"
+            f"目前的物品：{'、'.join(its)}\n\n目前的區域：{'、'.join(rgs)}")
+
+
+NO_REQ = re.compile(r"^(沒問題|沒有|沒了|沒有特別.*|無|不用|不需要|都可以|都行|ok|好|好的|可以)[。.!！\s]*$", re.I)
+
+
+def _subseq(a, b):
+    it = iter(b)
+    return all(c in it for c in a)
+
+
+def resolve_aliases(S, text):
+    """把簡寫對應成辨識結果的完整名稱（筆電→黑色筆記型電腦、白色桌面→白色桌面區域）。
+    只在「簡寫恰好對得上一個名稱」且不與已完整寫出的名稱重疊時才替換；對不上就保持原樣。"""
+    sc = S["scene"] or {}
+    all_names = [x["name"] for x in sc.get("items", []) + sc.get("regions", [])]
+    for full in sorted(all_names, key=len, reverse=True):
+        if full in text:
+            continue
+        spans = [(m.start(), m.end()) for o in all_names if o in text for m in re.finditer(re.escape(o), text)]
+        done = False
+        for n in range(len(full) - 1, 1, -1):
+            for i in range(len(text) - n + 1):
+                w = text[i:i + n]
+                if any(i < e and i + n > st for st, e in spans):
+                    continue
+                if _subseq(w, full) and sum(_subseq(w, o) for o in all_names) == 1:
+                    text, done = text[:i] + full + text[i + n:], True
+                    break
+            if done:
+                break
+    return text
+
+
+def normalize_reply(S, text):
+    """送給後端前：「沒問題」→ 依常用勾選補成合法句；其餘做簡稱對應。"""
+    waiting, S["await_clarify"] = S.pop("await_clarify", False), False
+    if waiting and NO_REQ.match(text.strip()):
+        its = S["scene"]["items"]
+        return "，".join(f"{i['name']}{'每天用' if S['usage'].get(i['item_id']) else '很少用'}" for i in its)
+    return resolve_aliases(S, text)
 
 
 def apply_agent(S, res):
@@ -342,13 +462,15 @@ def apply_agent(S, res):
     msg = esc(res.get("message"))
     if st == "needs_input":
         qs = "\n".join(f"- {esc(q['text'])}" for q in res.get("questions", []))
-        return f"{msg}\n\n{qs}\n\n直接在下方回答即可。"
+        hint = grammar_hint(S) if any(q["text"].startswith("請釐清「") for q in res.get("questions", [])) else ""
+        S["await_clarify"] = bool(hint)
+        return f"{msg}\n\n{qs}{hint}\n\n直接在下方回答即可。"
     if st == "plan_ready":
         return f"✅ 計畫已更新（v{p['plan_version']}）：{msg}\n\n步驟在右側「待辦清單」。"
     if st == "answered":
         loc = res.get("location")
         if loc:
-            return f"{msg}\n\n📍 **最後確認位置**：{names(S)(loc['region_id'])}（{esc(loc['confirmed_at'])}）"
+            return f"{msg}\n\n📍 **最後確認位置**：{names(S)(loc['region_id'])}（{esc(fmt_time(loc['confirmed_at']))}）"
         return f"{msg}\n\n_（沒有已確認位置；文字中若出現位置，僅為建議，並非實際位置）_"
     e = res.get("error") or {}
     hint = "可再送出一次重試" if e.get("retryable") else "此錯誤不建議直接重試"
@@ -389,6 +511,43 @@ def restore_photos(S, refs):
     return paths, missing
 
 
+def chat_file(sid):
+    return os.path.join(CACHE_DIR, _safe(sid), "chat.json")
+
+
+def save_chat(S):
+    """把完整對話（含 AI 的辨識摘要、提示、照片）存在本機，切換對話時原樣還原。"""
+    if not S.get("sid"):
+        return
+    d = os.path.join(CACHE_DIR, _safe(S["sid"]))
+    try:
+        os.makedirs(d, exist_ok=True)
+        for m in S["chat"]:
+            c = m.get("content")
+            if isinstance(c, dict) and c.get("path") and os.path.exists(c["path"]) \
+                    and not os.path.abspath(c["path"]).startswith(CACHE_DIR):
+                with open(c["path"], "rb") as fh:
+                    h = hashlib.sha1(fh.read()).hexdigest()[:12]
+                dst = os.path.join(d, f"chat_{h}{os.path.splitext(c['path'])[1].lower() or '.jpg'}")
+                if not os.path.exists(dst):
+                    shutil.copyfile(c["path"], dst)
+                c["path"] = dst
+        with open(chat_file(S["sid"]), "w", encoding="utf-8") as fh:
+            json.dump(S["chat"], fh, ensure_ascii=False)
+    except OSError:
+        pass
+
+
+def load_chat(sid):
+    try:
+        with open(chat_file(sid), encoding="utf-8") as fh:
+            chat = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return [m for m in chat if not (isinstance(m.get("content"), dict)
+                                    and not os.path.exists(m["content"].get("path", "")))]
+
+
 def reload_session(S):
     r = call(S, "reload", "GET", f"/sessions/{S['sid']}")
     S["scene"] = r.get("scene")
@@ -398,16 +557,18 @@ def reload_session(S):
     S["locations"] = {x["item_id"]: x for x in r.get("locations", [])}
     photos, missing = restore_photos(S, r.get("images", []))
     msgs, chat, placed = r.get("messages") or [], [], False
-    for m in msgs:
+    saved = load_chat(S["sid"])
+    for m in ([] if saved is not None else msgs):
         if m["role"] == "user" and not placed:  # 照片屬於第一則使用者訊息
             chat += [{"role": "user", "content": {"path": p}} for p in photos]
             placed = True
         chat.append({"role": m["role"], "content": esc(m["text"])})
-    if not placed:
+    if not placed and saved is None:
         chat += [{"role": "user", "content": {"path": p}} for p in photos]
-    S["chat"] = chat
-    S["requirement"] = next((m["text"] for m in msgs if m["role"] == "user"), S["requirement"])
-    if missing:
+    S["chat"] = saved if saved is not None else chat
+    first = next((m["text"] for m in msgs if m["role"] == "user"), S["requirement"])
+    S["requirement"] = re.split(r"\s*【房間資料】", first)[0].strip() if first else first  # 房間資料不混入 /plans
+    if missing and saved is None:
         say(S, "assistant", f"（有 {missing} 張照片無法還原：這台電腦沒有備份，後端也沒有提供圖片下載。）")
 
 
@@ -465,7 +626,7 @@ def h_chat(S, mm, room):
         say(S, "user", esc(text))
 
     if S["scene"] is None:
-        S["requirement"] = text + room_text(*room)
+        S["requirement"] = text  # 房間資料只在 analysis 傳給視覺模型
         if not S["sid"]:
             S["sid"] = call(S, "create", "POST", "/sessions", {})["session_id"]
             S["title"] = " ".join(text.split())[:22]
@@ -476,19 +637,29 @@ def h_chat(S, mm, room):
             S["image_ids"], S["uploaded_key"] = [i["image_id"] for i in r["images"]], key
             cache_uploads(S["sid"], files, r["images"])
         r = call(S, "analysis", "POST", f"/sessions/{S['sid']}/analysis",
-                 {"expected_revision": S["revision"], "image_ids": S["image_ids"], "user_message": S["requirement"]})
+                 {"expected_revision": S["revision"], "image_ids": S["image_ids"],
+                  "user_message": text + room_text(*room)})
         if not r["scene"].get("regions"):  # 沒辨識到任何收納區域＝不是房間照片
             S["uploaded_key"], S["keep_text"] = None, text
             return NOT_ROOM_MSG
         S["scene"], S["scene_confirmed"], S["goto"] = r["scene"], False, "scene"
         S["usage"] = default_usage(S["scene"], room[4])
+        S["orig_conf"] = confirm_ids(S["scene"])
         return scene_md(S)
+    text = normalize_reply(S, text)
     if not S["plan_started"]:
-        msg = S["requirement"] + (f"\n補充：{text}" if text else "")
+        msg = S["requirement"] + (f"，{text}" if text else "")
         return apply_agent(S, call(S, "plan", "POST", f"/sessions/{S['sid']}/plans",
                                    {"expected_revision": S["revision"], "user_message": msg}))
     return apply_agent(S, call(S, "message", "POST", f"/sessions/{S['sid']}/messages",
                                {"expected_revision": S["revision"], "user_message": text}))
+
+
+def confirm_ids(sc):
+    """原本就需要使用者確認的項目：needs_confirmation=True，或出現在 questions 的 related_ids。"""
+    ids = {x["item_id"] for x in sc["items"] if x["needs_confirmation"]} | \
+          {x["region_id"] for x in sc["regions"] if x["needs_confirmation"]}
+    return sorted(ids | {i for q in sc.get("questions") or [] for i in q.get("related_ids") or []})
 
 
 def default_usage(scene, fav_text):
@@ -498,13 +669,8 @@ def default_usage(scene, fav_text):
 
 
 def usage_text(S):
-    items, u = S["scene"]["items"], S.get("usage", {})
-    fav = [i["name"] for i in items if u.get(i["item_id"])]
-    if not fav:
-        return ""
-    rest = [i["name"] for i in items if not u.get(i["item_id"])]
-    out = "\n【物品使用頻率】\n- 常用（每天使用，請放在容易拿取處）：" + "、".join(fav)
-    return out + ("\n- 不常用：" + "、".join(rest) if rest else "")
+    u = S.get("usage", {})
+    return "，".join(f"{i['name']}每天用" for i in S["scene"]["items"] if u.get(i["item_id"]))
 
 
 def sig(S):
@@ -517,6 +683,7 @@ def finish(S, before, box):
     for h in S["history"]:
         if h["sid"] == S["sid"]:
             h["ts"] = time.time()
+    save_chat(S)
     goto = S.pop("goto", None)
     return (S, S["chat"], box, gr.Tabs(selected=goto) if goto else gr.update(), *render(S), S["history"])
 
@@ -561,18 +728,43 @@ def need(S, confirmed=False):
         return "請先確認辨識結果。"
 
 
+def clean_questions(scene):
+    """送出確認前：移除已勾「已確認」的 ID；原本有 related_ids 但被清空的題目整題刪除。"""
+    sc = json.loads(json.dumps(scene))
+    pending = {x["item_id"] for x in sc["items"] if x["needs_confirmation"]} | \
+              {x["region_id"] for x in sc["regions"] if x["needs_confirmation"]}
+    kept = []
+    for q in sc.get("questions") or []:
+        ids = q.get("related_ids") or []
+        new = [i for i in ids if i in pending]
+        if ids and not new:
+            continue
+        kept.append({**q, "related_ids": new})
+    sc["questions"] = kept
+    return sc
+
+
 def h_confirm(S):
     if (m := need(S)) or not S["scene"]:
         raise Notice(m or "請先分析照片。")
     if S["plan_started"]:
         raise Notice("已建立計畫，辨識不能再修改；請用對話回報調整。")
-    left = sum(1 for x in S["scene"]["items"] + S["scene"]["regions"] if x["needs_confirmation"])
+    sc = S["scene"]
+    unk = [esc(r["name"]) for r in sc["regions"] if r["availability"] == "unknown"]
+    if unk:
+        gr.Warning("還有區域的可用狀態是「未知」")
+        raise Notice(f"⚠️ 這些區域的可用狀態還是「未知」：{'、'.join(unk)}。請到「辨識結果」改選「可用」或「不可用」。")
+    bad = [esc(x["name"]) for x in sc["regions"] + sc["items"] if x["needs_confirmation"]]
+    if bad:
+        gr.Warning(f"還有 {len(bad)} 項沒勾「已確認」")
+        raise Notice(f"⚠️ 還有 {len(bad)} 項沒勾「已確認」：{'、'.join(bad)}。請全部檢查並勾選後才能繼續（沒勾的項目下方有紅字提醒）。")
     r = call(S, "confirm", "PUT", f"/sessions/{S['sid']}/scene/confirmation",
-             {"expected_revision": S["revision"], "scene": S["scene"]})
+             {"expected_revision": S["revision"], "scene": clean_questions(S["scene"])})
     S["scene"], S["scene_confirmed"] = r["scene"], True
-    say(S, "assistant", "✅ 辨識已確認" + (f"（還有 {left} 項沒勾「已確認」，仍已送出）" if left else "") + "，正在產生計畫…")
+    say(S, "assistant", "✅ 辨識已確認，正在產生計畫…")
+    msg = "，".join(x for x in (S["requirement"].strip(), usage_text(S)) if x)
     return apply_agent(S, call(S, "plan", "POST", f"/sessions/{S['sid']}/plans",
-                               {"expected_revision": S["revision"], "user_message": S["requirement"] + usage_text(S)}))
+                               {"expected_revision": S["revision"], "user_message": msg}))
 
 
 def h_complete(S, sel):
@@ -620,7 +812,7 @@ def h_search(S, q):
             r = call(S, "query", "GET", f"/sessions/{S['sid']}/items/{it['item_id']}/location")
             loc = r.get("location")
             if loc:
-                out.append(f"📍 **{esc(it['name'])}**：{n(loc['region_id'])}（{esc(loc['confirmed_at'])}）")
+                out.append(f"📍 **{esc(it['name'])}**：{n(loc['region_id'])}（{esc(fmt_time(loc['confirmed_at']))}）")
             elif r.get("suggested_region_id"):
                 out.append(f"❔ **{esc(it['name'])}**：沒有確認紀錄　💡 建議位置 {n(r['suggested_region_id'])}（尚未確認，不代表實際位置）")
             else:
@@ -715,6 +907,21 @@ def on_load(hist, S):
 
 
 # ---------- 辨識結果：逐列元件（修改即時檢查、即時生效）----------
+def warn_text(kind, x):
+    if not x["needs_confirmation"]:
+        return ""
+    if kind == "region" and x["availability"] == "unknown":
+        t = "⚠️ 可用狀態還是「未知」：請先選「可用」或「不可用」，再勾「已確認」。"
+    else:
+        t = "⚠️ 這項還沒勾「已確認」，請檢查後勾選；全部勾選才能繼續。"
+    return f"<small style='color:#d9381e'>{t}</small>"
+
+
+def warn_update(kind, x):
+    t = warn_text(kind, x)
+    return gr.update(value=t, visible=bool(t))
+
+
 def region_row(S, r, locked):
     """回傳名稱欄位；名稱的即時檢查由 scene_panel 統一註冊（需要同步更新物品的下拉選單）。"""
     rid = r["region_id"]
@@ -722,14 +929,28 @@ def region_row(S, r, locked):
         nm = gr.Textbox(value=r["name"], label="區域名稱", scale=3, max_lines=1, interactive=not locked)
         av = gr.Dropdown(AVAIL_CH, value=AVAIL.get(r["availability"], "未知"), label="可用狀態", scale=2,
                          interactive=not locked)
-        ok = gr.Checkbox(value=not r["needs_confirmation"], label="已確認", interactive=not locked, scale=1,
-                         min_width=100)
+    with gr.Row():
+        can = True  # 可反覆勾選；h_confirm 會擋住未勾項目，不會送出不合法的 scene
+        ok = gr.Checkbox(value=(not r["needs_confirmation"]) if can else True, label="已確認",
+                         interactive=(not locked) and can, scale=1, min_width=100)
+    wn = gr.Markdown(warn_text("region", r), visible=bool(warn_text("region", r))) if (not locked and can) else None
     with gr.Row():
         boxes = [gr.Textbox(value=fmt((r.get("dimensions") or {}).get(key)), label=f"{lab} (cm)", placeholder="未知",
                             max_lines=1, interactive=not locked, scale=1) for key, lab in DIMS]
 
     def on_avail(S, v, rid=rid):
-        find(S, "region", rid)["availability"] = AVAIL_REV[v]
+        reg = find(S, "region", rid)
+        if not can:  # 原本已確認的區域：可改可用／不可用，但不能退回「未知」（後端會 422）
+            if v == "未知":
+                gr.Warning("這個區域已確認過，不能改回「未知」。")
+                return gr.update(value=AVAIL.get(reg["availability"], "未知"))
+            reg["availability"] = AVAIL_REV[v]
+            return gr.update()
+        reg["availability"] = AVAIL_REV[v]
+        if reg["availability"] == "unknown":  # scene.py：未知狀態必須標示需確認
+            reg["needs_confirmation"] = True
+            return gr.update(value=False), warn_update("region", reg)
+        return gr.update(), warn_update("region", reg)
 
     def on_dim(S, text, rid, key, lab):
         reg = find(S, "region", rid)
@@ -741,14 +962,22 @@ def region_row(S, r, locked):
         return fmt(v)
 
     def on_ok(S, v, rid=rid):
-        find(S, "region", rid)["needs_confirmation"] = not v
+        reg = find(S, "region", rid)
+        if v and reg["availability"] == "unknown":
+            gr.Warning("可用狀態是「未知」時不能勾已確認，請先選「可用」或「不可用」。")
+            reg["needs_confirmation"] = True
+            return gr.update(value=False), warn_update("region", reg)
+        reg["needs_confirmation"] = not v
+        return gr.update(), warn_update("region", reg)
 
-    av.input(on_avail, [state, av], None)
+    if not locked:
+        av.input(on_avail, [state, av], [ok, wn] if can else [av], show_progress="hidden")
+        if can:
+            ok.input(on_ok, [state, ok], [ok, wn], show_progress="hidden")
     for box, (key, lab) in zip(boxes, DIMS):
         fn = lambda S, t, rid=rid, key=key, lab=lab: on_dim(S, t, rid, key, lab)
-        box.blur(fn, [state, box], box)
-        box.submit(fn, [state, box], box)
-    ok.input(on_ok, [state, ok], None)
+        box.blur(fn, [state, box], box, show_progress="hidden")
+        box.submit(fn, [state, box], box, show_progress="hidden")
     return nm
 
 
@@ -762,8 +991,10 @@ def item_row(S, it, locked):
     with gr.Row():
         fav = gr.Checkbox(value=bool(S["usage"].get(iid)), label="常用（經常拿取）", interactive=not locked, scale=1,
                           min_width=140)
-        ok = gr.Checkbox(value=not it["needs_confirmation"], label="已確認", interactive=not locked, scale=1,
-                         min_width=100)
+        can = True
+        ok = gr.Checkbox(value=(not it["needs_confirmation"]) if can else True, label="已確認",
+                         interactive=(not locked) and can, scale=1, min_width=100)
+    wn = gr.Markdown(warn_text("item", it), visible=bool(warn_text("item", it))) if (not locked and can) else None
     if it.get("observation"):
         gr.Markdown(f"<small style='color:#9a958a'>AI 觀察：{esc(it['observation'])}</small>")
 
@@ -779,16 +1010,19 @@ def item_row(S, it, locked):
         find(S, "item", iid)["observed_region_id"] = v
 
     def on_ok(S, v, iid=iid):
-        find(S, "item", iid)["needs_confirmation"] = not v
+        x = find(S, "item", iid)
+        x["needs_confirmation"] = not v
+        return warn_update("item", x)
 
     def on_fav(S, v, iid=iid):
         S["usage"][iid] = bool(v)
 
-    fav.input(on_fav, [state, fav], None)
-    nm.blur(on_name, [state, nm], nm)
-    nm.submit(on_name, [state, nm], nm)
-    ob.input(on_obs, [state, ob], None)
-    ok.input(on_ok, [state, ok], None)
+    fav.input(on_fav, [state, fav], None, show_progress="hidden")
+    nm.blur(on_name, [state, nm], nm, show_progress="hidden")
+    nm.submit(on_name, [state, nm], nm, show_progress="hidden")
+    ob.input(on_obs, [state, ob], None, show_progress="hidden")
+    if not locked and can:
+        ok.input(on_ok, [state, ok], wn, show_progress="hidden")
     return ob
 
 
@@ -804,7 +1038,7 @@ with gr.Blocks(title="幫我整理 Help Me Tidy") as demo:
     meta = gr.Markdown(visible=False)
 
     with gr.Sidebar(position="left", open=True, width=280):
-        gr.Markdown("### 🧹 幫我整理")
+        gr.Markdown("### 🧹 Help me tidy")
         b_new = gr.Button("＋ 新對話", variant="primary")
         gr.Markdown("**對話紀錄**")
 
@@ -822,11 +1056,12 @@ with gr.Blocks(title="幫我整理 Help Me Tidy") as demo:
                 b.click(panel(lambda S, sid=h["sid"]: h_open(S, sid)), [state], common, trigger_mode="once")
                 d.click(panel(lambda S, sid=h["sid"]: h_forget(S, sid)), [state], common, trigger_mode="once")
 
-    with gr.Row(equal_height=False):
+    with gr.Row(equal_height=False, elem_id="main-row"):
         with gr.Column(scale=6, elem_id="chat-col"):
-            chat = gr.Chatbot(height="68vh", show_label=False, elem_id="chat", placeholder=GREETING)
+            chat = gr.Chatbot(height="calc(100vh - 150px)", show_label=False, elem_id="chat", placeholder=GREETING,
+                          group_consecutive_messages=False)
             mm = gr.MultimodalTextbox(show_label=False, file_types=["image"], file_count="multiple", lines=1, max_lines=6,
-                                      placeholder="描述你的需求，例如：課本要放順手的地方", elem_id="mm-box")
+                                      placeholder="描述你的需求，例如：課本不要放抽屜，水壺每天用", elem_id="mm-box")
         with gr.Column(scale=5, elem_id="panel"):
             with gr.Tabs() as tabs:
                 with gr.Tab("房間資料", id="room"):
@@ -864,8 +1099,8 @@ with gr.Blocks(title="幫我整理 Help Me Tidy") as demo:
                                     find(S, "region", rid)["name"] = v
                                 regs = [(x["name"], x["region_id"]) for x in S["scene"]["regions"]]
                                 return (v, *[gr.update(choices=regs) for _ in range(n)])  # 只更新下拉，不重繪表單
-                            rbox.blur(on_rname, [state, rbox], [rbox, *idds])
-                            rbox.submit(on_rname, [state, rbox], [rbox, *idds])
+                            rbox.blur(on_rname, [state, rbox], [rbox, *idds], show_progress="hidden")
+                            rbox.submit(on_rname, [state, rbox], [rbox, *idds], show_progress="hidden")
                         if not locked:
                             b = gr.Button("確認辨識並產生計畫", variant="primary")
                             b.click(None, None, None, js=BLUR_JS)
@@ -876,7 +1111,7 @@ with gr.Blocks(title="幫我整理 Help Me Tidy") as demo:
                     remind = gr.Markdown()
                     b_done = gr.Button("我已把勾選的物品移到指定位置，確認完成", variant="primary")
                     with gr.Accordion("配置與理由", open=False):
-                        plan_table = gr.Markdown()
+                        plan_table = gr.Markdown(elem_id="plan-table")
                 with gr.Tab("物品位置", id="loc"):
                     q = gr.Textbox(label="查詢物品", placeholder="輸入物品名稱，例如：課本（Enter 查詢）", max_lines=1)
                     q_out = gr.Markdown()
