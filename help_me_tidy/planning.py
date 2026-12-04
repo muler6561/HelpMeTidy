@@ -185,7 +185,7 @@ def _reference_errors(scene, requirements):
     return errors
 
 
-def _allowed(scene, requirements, item_id):
+def allowed_regions(scene, requirements, item_id):
     allowed = {r.region_id for r in scene.regions if r.availability != "unavailable"}
     for entry in requirements.entries:
         if entry.kind != "hard_constraint":
@@ -217,13 +217,13 @@ def validate_plan(scene: SceneAnalysis, requirements: Requirements, plan: Plan) 
         if assignment.item_id not in items or assignment.region_id not in regions:
             errors.append("配置引用不存在的物品或區域")
             continue
-        if assignment.region_id not in _allowed(scene, requirements, assignment.item_id):
+        if assignment.region_id not in allowed_regions(scene, requirements, assignment.item_id):
             errors.append(f"{assignment.item_id} 違反禁用、留空或指定位置條件")
         if items[assignment.item_id].needs_confirmation or regions[assignment.region_id].needs_confirmation:
             errors.append("配置使用尚待確認的物品或區域")
         if regions[assignment.region_id].availability != "available":
             errors.append("配置區域尚未確認可用")
-        warning = _fit_question(items[assignment.item_id].name, regions[assignment.region_id].name)
+        warning = fit_question(items[assignment.item_id].name, regions[assignment.region_id].name)
         if warning not in plan.pending_confirmations:
             errors.append("未知容量必須列入待確認事項")
     ids = [plan.plan_id] + [s.step_id for s in plan.steps]
@@ -239,12 +239,12 @@ def validate_plan(scene: SceneAnalysis, requirements: Requirements, plan: Plan) 
     return errors
 
 
-def _fit_question(item_name, region_name):
+def fit_question(item_name, region_name):
     return f"請確認「{item_name}」在「{region_name}」的可用容量與實際尺寸；目前不能確定放得下。"
 
 
 def create_plan(scene: SceneAnalysis, requirements: Requirements, *, based_on_revision: int = 0,
-                allocator=allocate_id) -> PlanningResult:
+                allocator=allocate_id, previous_regions: dict[str, str] | None = None) -> PlanningResult:
     scene = SceneAnalysis.model_validate(scene.model_dump())
     requirements = Requirements.model_validate(requirements.model_dump())
     reference_errors = _reference_errors(scene, requirements)
@@ -256,11 +256,12 @@ def create_plan(scene: SceneAnalysis, requirements: Requirements, *, based_on_re
     if not scene.items:
         questions.append(_question("尚未登錄物品，請先補充現況。", [], allocator))
     assignments, steps, pending = [], [], []
+    previous_regions = previous_regions or {}
     for item in scene.items:
         if item.needs_confirmation:
             questions.append(_question(f"請先確認物品「{item.name}」。", [item.item_id], allocator))
             continue
-        allowed = _allowed(scene, requirements, item.item_id)
+        allowed = allowed_regions(scene, requirements, item.item_id)
         if not allowed:
             questions.append(_question(
                 f"「{item.name}」沒有符合所有限制的區域；請確認衝突條件或補充可用區域。",
@@ -277,7 +278,8 @@ def create_plan(scene: SceneAnalysis, requirements: Requirements, *, based_on_re
         avoided = {rid for e in requirements.entries if e.kind == "preference"
                    and e.rule == "forbidden_region" and item.item_id in e.item_ids for rid in e.region_ids}
         target = min(available, key=lambda r: (r.region_id in avoided,
-                     r.region_id not in preferred, r.region_id != item.observed_region_id, r.region_id))
+                     r.region_id not in preferred, r.region_id != previous_regions.get(item.item_id),
+                     r.region_id != item.observed_region_id, r.region_id))
         reason = "符合所有硬限制，依位置偏好優先，再優先沿用觀察區域以減少搬動。"
         usage = [e.value for e in requirements.entries if e.rule == "usage_frequency" and item.item_id in e.item_ids]
         if usage:
@@ -286,7 +288,7 @@ def create_plan(scene: SceneAnalysis, requirements: Requirements, *, based_on_re
         steps.append(PlanStep(step_id=allocator("step"), item_ids=[item.item_id],
                              target_region_id=target.region_id,
                              instruction=f"先確認「{target.name}」有足夠空間；若可容納，將「{item.name}」整理至該區域；若放不下請回報。"))
-        pending.append(_fit_question(item.name, target.name))
+        pending.append(fit_question(item.name, target.name))
     if questions:
         return PlanningResult(status="needs_input", message="請先補充或釐清以下條件。", questions=questions, plan=None)
     # Preserve unrelated unknowns too, without presenting them as resolved facts.
