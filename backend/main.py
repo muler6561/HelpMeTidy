@@ -6,7 +6,6 @@ backend/main.py - Help Me Tidy FastAPI HTTP 整合層
 - Gemini Agent 模組用於照片分析、初次規劃與對話
 """
 
-import traceback
 from typing import Any, Dict, List, Optional, Protocol
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
@@ -14,8 +13,8 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from help_me_tidy.execution import RunStopped
 from help_me_tidy.scene import Question, SceneAnalysis, allocate_id
+from help_me_tidy.execution import RunStopped
 from help_me_tidy.tools import Plan, Requirements, ToolContext, Tools, UserActions
 
 from backend.schemas import (
@@ -630,7 +629,6 @@ tools = Tools(backend)
 user_actions = UserActions(backend)
 agent: AgentModuleProtocol = HybridAgent()
 
-
 def configure_runtime(
     new_backend: SQLiteBackend, new_agent: Optional[AgentModuleProtocol] = None
 ) -> None:
@@ -757,10 +755,8 @@ def analyze_scene(sid: str, req: AnalyzeSceneRequest) -> Any:
         rev = state_res["revision"]
 
         resumed = rev == req.expected_revision + 1 and any(
-            m.get("request_id") == req.request_id
-            and m.get("role") == "user"
-            and m.get("text") == req.user_message
-            for m in state["messages"]
+            m.get("request_id") == req.request_id and m.get("role") == "user"
+            and m.get("text") == req.user_message for m in state["messages"]
         )
         if rev != req.expected_revision and not resumed:
             raise ApiError(
@@ -779,12 +775,7 @@ def analyze_scene(sid: str, req: AnalyzeSceneRequest) -> Any:
             )
 
         if len(set(req.image_ids)) != len(req.image_ids):
-            raise ApiError(
-                422,
-                "INVALID_REFERENCE",
-                "分析使用的圖片 ID 不可重複。",
-                request_id=req.request_id,
-            )
+            raise ApiError(422, "INVALID_REFERENCE", "分析使用的圖片 ID 不可重複。", request_id=req.request_id)
         # 驗證所有 image_ids 皆屬於本 session
         img_map = {img["image_id"]: ImageRef.model_validate(img) for img in state["images"]}
         selected_refs: List[ImageRef] = []
@@ -812,14 +803,8 @@ def analyze_scene(sid: str, req: AnalyzeSceneRequest) -> Any:
         # 先保存使用者輸入文字
         if not resumed:
             msg_res = backend.append_message(
-                ToolContext(
-                    session_id=sid,
-                    operation_id=f"{req.request_id}:user_msg",
-                    expected_revision=rev,
-                ),
-                MessageRole.USER,
-                req.user_message,
-                req.request_id,
+                ToolContext(session_id=sid, operation_id=f"{req.request_id}:user_msg", expected_revision=rev),
+                MessageRole.USER, req.user_message, req.request_id,
             )
             if not msg_res["ok"]:
                 _raise_from_tool_result(msg_res, req.request_id)
@@ -828,25 +813,14 @@ def analyze_scene(sid: str, req: AnalyzeSceneRequest) -> Any:
         # 呼叫 Agent 分析照片（分析接口模型失敗依規格回 HTTP 503）
         try:
             analyzed_scene = agent.analyze_scene(
-                sid,
-                selected_refs,
-                image_bytes_map,
-                req.user_message,
-                request_id=req.request_id,
+                sid, selected_refs, image_bytes_map, req.user_message, request_id=req.request_id
             )
         except RunStopped as exc:
-            print(f"[analyze_scene 失敗 - RunStopped] {exc.code}: {exc}")
             raise ApiError(
-                503,
-                "SERVICE_UNAVAILABLE" if exc.retryable else exc.code,
-                str(exc),
-                request_id=req.request_id,
-                retryable=exc.retryable,
-                details=exc.details,
+                503, "SERVICE_UNAVAILABLE" if exc.retryable else exc.code, str(exc),
+                request_id=req.request_id, retryable=exc.retryable, details=exc.details,
             ) from None
-        except Exception as exc:
-            print(f"[analyze_scene 失敗] {type(exc).__name__}: {exc}")
-            traceback.print_exc()
+        except Exception:
             raise ApiError(
                 503,
                 "SERVICE_UNAVAILABLE",
@@ -970,9 +944,7 @@ def create_plan(sid: str, req: CreatePlanRequest) -> Any:
         # 進入 Agent 執行：可預期失敗依規格回 HTTP 200 + status=failed
         try:
             result = agent.create_plan(tools, sid, req.request_id, rev, req.user_message)
-        except Exception as exc:
-            print(f"[create_plan 失敗] {type(exc).__name__}: {exc}")
-            traceback.print_exc()
+        except Exception:
             latest_rev = tools.get_session_state(ToolContext(session_id=sid))["revision"]
             result = AgentResult(
                 request_id=req.request_id,
@@ -1052,9 +1024,7 @@ def send_message(sid: str, req: SendMessageRequest) -> Any:
             result = agent.handle_message(
                 tools, sid, req.request_id, rev, req.user_message
             )
-        except Exception as exc:
-            print(f"[send_message 失敗] {type(exc).__name__}: {exc}")
-            traceback.print_exc()
+        except Exception:
             latest_rev = tools.get_session_state(ToolContext(session_id=sid))["revision"]
             result = AgentResult(
                 request_id=req.request_id,

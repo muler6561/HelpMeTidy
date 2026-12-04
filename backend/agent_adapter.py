@@ -13,7 +13,7 @@ from help_me_tidy.execution import Budget, RunStopped
 
 from backend.schemas import AgentResult, Error
 
-load_dotenv(override=True)
+load_dotenv()
 logger = logging.getLogger("help_me_tidy.gemini")
 if not logger.handlers:
     logger.addHandler(logging.StreamHandler())
@@ -22,9 +22,8 @@ logger.propagate = False
 
 
 def gemini_settings():
-    load_dotenv(override=True)
     key = os.getenv("GEMINI_API_KEY", "").strip()
-    model = (os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
+    model = (os.getenv("GEMINI_MODEL") or "gemini-3.6-flash").strip()
     try:
         timeout_ms = int(os.getenv("GEMINI_TIMEOUT_MS", "60000"))
     except ValueError:

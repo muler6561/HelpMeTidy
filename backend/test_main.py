@@ -18,7 +18,7 @@ FAKE_JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 128
 class FailingAgent(MockAgent):
     """模擬模型服務中斷，驗證 HTTP 錯誤轉換策略。"""
 
-    def analyze_scene(self, session_id, images, image_bytes_map, user_message):
+    def analyze_scene(self, session_id, images, image_bytes_map, user_message, *, request_id=None):
         raise RuntimeError("model unavailable during analysis")
 
     def create_plan(self, tools_client, session_id, request_id, expected_revision, user_message):

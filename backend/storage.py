@@ -11,6 +11,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
+from time import monotonic
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from help_me_tidy.scene import (
@@ -171,10 +172,23 @@ class SQLiteBackend:
             {"context": context.model_dump(), "name": name, "payload": payload}
         )
 
-        with self._lock:
+        deadline = context.deadline
+        if deadline is None:
+            self._lock.acquire()
+        elif not self._lock.acquire(timeout=max(0, deadline - monotonic())):
+            return failure("EXECUTION_LIMIT", "等待 SQLite 交易時已達時限", None)
+        try:
             tx_started = False
             current_revision: Optional[int] = None
+            adjusted_timeout = False
             try:
+                if deadline is not None:
+                    remaining_ms = int((deadline - monotonic()) * 1000)
+                    if remaining_ms <= 0:
+                        return failure("EXECUTION_LIMIT", "SQLite 交易已達時限", None)
+                    if remaining_ms < 5000:
+                        self._conn.execute(f"PRAGMA busy_timeout={remaining_ms}")
+                        adjusted_timeout = True
                 self._conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 tx_started = True
 
@@ -222,7 +236,7 @@ class SQLiteBackend:
                     data, changed = action(working)
                 except ToolError as exc:
                     self._conn.execute("ROLLBACK")
-                    return failure(exc.code, exc.message, current_revision)
+                    return failure(exc.code, exc.message, current_revision, exc.details)
 
                 # 4. 若有實際資料變更，遞增 revision 並寫回 sessions
                 if write and changed:
@@ -261,6 +275,9 @@ class SQLiteBackend:
                         ),
                     )
 
+                if deadline is not None and monotonic() >= deadline:
+                    self._conn.execute("ROLLBACK")
+                    return failure("EXECUTION_LIMIT", "SQLite 交易已達時限", current_revision)
                 self._conn.execute("COMMIT")
                 return deepcopy(result)
 
@@ -271,6 +288,15 @@ class SQLiteBackend:
                     except sqlite3.Error:
                         pass
                 return _service_unavailable(current_revision)
+            except BaseException:
+                if tx_started and self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+            finally:
+                if adjusted_timeout:
+                    self._conn.execute("PRAGMA busy_timeout=5000")
+        finally:
+            self._lock.release()
 
     def create_session(
         self,
@@ -636,6 +662,13 @@ class SQLiteBackend:
                     (request_id,),
                 ).fetchone()
                 if row is not None:
+                    if row["payload_hash"] == payload_hash and row["status"] == "retryable":
+                        self._conn.execute(
+                            "UPDATE http_requests SET status = 'in_progress', updated_at = ? WHERE request_id = ?",
+                            (_utc_now_iso(), request_id),
+                        )
+                        self._conn.execute("COMMIT")
+                        return None, payload_hash
                     self._conn.execute("ROLLBACK")
                     if row["payload_hash"] != payload_hash:
                         return (
@@ -713,15 +746,22 @@ class SQLiteBackend:
                 self._conn.execute("ROLLBACK")
                 raise
 
-    def abort_http_request(self, request_id: str) -> None:
+    def abort_http_request(self, request_id: str, *, retain_for_retry: bool = False) -> None:
         """複合路由失敗時清除 in_progress 標記，避免鎖死同一 request_id。"""
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                self._conn.execute(
-                    "DELETE FROM http_requests WHERE request_id = ? AND status = 'in_progress'",
-                    (request_id,),
-                )
+                if retain_for_retry:
+                    self._conn.execute(
+                        "UPDATE http_requests SET status = 'retryable', updated_at = ? "
+                        "WHERE request_id = ? AND status = 'in_progress'",
+                        (_utc_now_iso(), request_id),
+                    )
+                else:
+                    self._conn.execute(
+                        "DELETE FROM http_requests WHERE request_id = ? AND status = 'in_progress'",
+                        (request_id,),
+                    )
                 self._conn.execute("COMMIT")
             except sqlite3.Error:
                 self._conn.execute("ROLLBACK")

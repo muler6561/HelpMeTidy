@@ -3,6 +3,7 @@
 from copy import deepcopy
 from datetime import datetime, timezone
 from threading import RLock
+from time import monotonic
 from typing import Literal, Protocol
 
 from pydantic import Field, ValidationError, model_validator
@@ -91,6 +92,7 @@ class ToolContext(Contract):
     session_id: Text
     operation_id: Text | None = None
     expected_revision: int | None = Field(default=None, ge=0)
+    deadline: float | None = Field(default=None, exclude=True, allow_inf_nan=False)
 
 
 class State(Contract):
@@ -114,22 +116,23 @@ class Record(Contract):
 
 
 class ToolError(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, details=None):
         self.code, self.message = code, message
+        self.details = details or {}
 
 
 def success(data, revision):
     return {'ok': True, 'data': data, 'error': None, 'revision': revision}
 
 
-def failure(code, message, revision):
+def failure(code, message, revision, details=None):
     return {'ok': False, 'data': None, 'error': {
-        'code': code, 'message': message, 'retryable': False, 'details': {},
+        'code': code, 'message': message, 'retryable': False, 'details': details or {},
     }, 'revision': revision}
 
 
 class ToolBackend(Protocol):
-    """Replace with C's adapter; run action and deduplication in one transaction."""
+    """Run action and deduplication in one transaction within context.deadline."""
 
     def execute(self, context: ToolContext, name: str, payload: dict,
                 write: bool, action) -> dict: ...
@@ -149,9 +152,15 @@ class MemoryBackend:
             return success(state.model_dump(mode='json'), 0)
 
     def execute(self, context, name, payload, write, action):
-        with self._lock:
+        deadline = context.deadline
+        timeout = max(0, deadline - monotonic()) if deadline is not None else -1
+        if not self._lock.acquire(timeout=timeout):
+            return failure('EXECUTION_LIMIT', '等待資料交易時已達時限', None)
+        try:
             stored = self._sessions.get(context.session_id)
             revision = stored.state.revision if stored else None
+            if deadline is not None and monotonic() >= deadline:
+                return failure('EXECUTION_LIMIT', '資料交易已達時限', revision)
             fingerprint = {'context': context.model_dump(), 'name': name, 'payload': payload}
             if write:
                 if context.operation_id is None or context.expected_revision is None:
@@ -169,14 +178,21 @@ class MemoryBackend:
             try:
                 data, changed = action(working)
             except ToolError as exc:
-                return failure(exc.code, exc.message, revision)
+                return failure(exc.code, exc.message, revision, exc.details)
             if write and changed:
                 working.state.revision += 1
-                self._sessions[context.session_id] = working
             result = success(data, working.state.revision)
+            detached = deepcopy(result)
+            operation = (deepcopy(fingerprint), deepcopy(result)) if write else None
+            if deadline is not None and monotonic() >= deadline:
+                return failure('EXECUTION_LIMIT', '資料交易已達時限', revision)
+            if write and changed:
+                self._sessions[context.session_id] = working
             if write:
-                self._operations[context.operation_id] = (deepcopy(fingerprint), deepcopy(result))
-            return deepcopy(result)
+                self._operations[context.operation_id] = operation
+            return detached
+        finally:
+            self._lock.release()
 
     def history(self, session_id: str) -> dict:
         """Trusted inspection for tests/back-end handoff, not a model tool."""
@@ -189,6 +205,22 @@ def references(state, item_ids, region_ids):
     regions = {r.region_id for r in state.scene.regions} if state.scene else set()
     if not set(item_ids) <= items or not set(region_ids) <= regions:
         raise ToolError('INVALID_REFERENCE', '引用不存在於本工作階段的物品或區域')
+
+
+def conflicting_requirements(requirements):
+    hard = [r for r in requirements.entries if r.kind == 'hard_constraint']
+    conflicts = []
+    for req in hard:
+        if req.rule != 'required_region':
+            continue
+        target = req.region_ids[0]
+        for other in hard:
+            overlap = set(req.item_ids) & set(other.item_ids)
+            if ((other.rule == 'required_region' and overlap and target not in other.region_ids)
+                    or (other.rule == 'forbidden_region' and overlap and target in other.region_ids)
+                    or (other.rule == 'keep_region_empty' and target in other.region_ids)):
+                conflicts.append((req, other))
+    return conflicts
 
 
 def validate(record: Record, candidate: Plan) -> dict:
@@ -238,17 +270,8 @@ def validate(record: Record, candidate: Plan) -> dict:
             if forbidden or required or empty:
                 reject('CONSTRAINT_VIOLATION', '配置違反硬限制', [req.requirement_id, item, region])
     # Detect contradictory required locations even when omitted from the candidate.
-    hard = [r for r in state.requirements.entries if r.kind == 'hard_constraint']
-    for req in hard:
-        if req.rule != 'required_region':
-            continue
-        target = req.region_ids[0]
-        for other in hard:
-            overlap = set(req.item_ids) & set(other.item_ids)
-            if ((other.rule == 'required_region' and overlap and target not in other.region_ids)
-                    or (other.rule == 'forbidden_region' and overlap and target in other.region_ids)
-                    or (other.rule == 'keep_region_empty' and target in other.region_ids)):
-                reject('CONFLICTING_REQUIREMENTS', '硬限制互相衝突，需使用者釐清', [req.requirement_id, other.requirement_id])
+    for req, other in conflicting_requirements(state.requirements):
+        reject('CONFLICTING_REQUIREMENTS', '硬限制互相衝突，需使用者釐清', [req.requirement_id, other.requirement_id])
     historical = {s.step_id: s for p in record.plans for s in p.steps}
     seen, covered = set(), set()
     for step in candidate.steps:
@@ -276,6 +299,17 @@ def validate(record: Record, candidate: Plan) -> dict:
                 reject('LOST_PROGRESS', '未受影響的已完成步驟必須保留', [step.step_id])
     return {'valid': not violations, 'violations': violations, 'warnings': warnings,
             'validated_revision': state.revision}
+
+
+def store_plan(record: Record, candidate: Plan) -> dict:
+    report = validate(record, candidate)
+    if not report['valid']:
+        codes = {v['code'] for v in report['violations']}
+        code = next((c for c in ('REVISION_CONFLICT', 'PLAN_VERSION_CONFLICT') if c in codes), 'PLAN_INVALID')
+        raise ToolError(code, '計畫未通過驗證', {'violations': report['violations']})
+    record.state.current_plan = candidate.model_copy(deep=True)
+    record.plans.append(candidate.model_copy(deep=True))
+    return {'plan': candidate.model_dump(mode='json')}
 
 
 class EmptyArgs(Contract):
@@ -322,6 +356,21 @@ class Tools:
     def lookup_item_location(self, context, item_id):
         return self.call('lookup_item_location', {'item_id': item_id}, context)
 
+    def revise_plan_from_feedback(self, context, feedback):
+        """Apply feedback resolved by the trusted Agent, in a single transaction."""
+        from .feedback import apply_feedback
+
+        return self.backend.execute(context, 'revise_plan_from_feedback',
+                                    feedback.model_dump(mode='json'), True,
+                                    lambda record: apply_feedback(record, feedback))
+
+    def apply_planning_input(self, context, inputs, message):
+        from .planning_turn import apply_planning_input
+
+        return self.backend.execute(context, 'apply_planning_input',
+                                    {'inputs': inputs.model_dump(mode='json'), 'message': message}, True,
+                                    lambda record: apply_planning_input(record, inputs, message))
+
     def definitions(self):
         return [{'name': name, 'description': desc, 'parameters': args.model_json_schema()}
                 for name, (args, _, desc) in TOOL_SPECS.items()]
@@ -353,20 +402,15 @@ class Tools:
             for q in args.requirements.questions:
                 if not set(q.related_ids) <= entities:
                     raise ToolError('INVALID_REFERENCE', '需求問題引用不存在的實體')
+            if state.requirements == args.requirements:
+                return {'requirements': state.requirements.model_dump(mode='json')}, False
             state.requirements = args.requirements.model_copy(deep=True)
             record.requirements_history.append(state.requirements.model_copy(deep=True))
             return {'requirements': state.requirements.model_dump(mode='json')}, True
-        if name in ('validate_plan', 'save_plan'):
-            report = validate(record, args.candidate)
-            if name == 'validate_plan':
-                return report, False
-            if not report['valid']:
-                codes = {v['code'] for v in report['violations']}
-                code = next((c for c in ('REVISION_CONFLICT', 'PLAN_VERSION_CONFLICT') if c in codes), 'PLAN_INVALID')
-                raise ToolError(code, '計畫未通過驗證，請呼叫 validate_plan 查看原因')
-            state.current_plan = args.candidate.model_copy(deep=True)
-            record.plans.append(args.candidate.model_copy(deep=True))
-            return {'plan': state.current_plan.model_dump(mode='json')}, True
+        if name == 'validate_plan':
+            return validate(record, args.candidate), False
+        if name == 'save_plan':
+            return store_plan(record, args.candidate), True
         if name == 'lookup_item_location':
             if not state.scene or args.item_id not in {i.item_id for i in state.scene.items}:
                 raise ToolError('ITEM_NOT_FOUND', '沒有此物品紀錄')

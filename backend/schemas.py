@@ -167,7 +167,7 @@ class UploadImagesResponse(BaseModel):
 class AnalyzeSceneRequest(BaseModel):
     request_id: str
     expected_revision: int = Field(..., ge=0)
-    image_ids: List[str] = Field(..., min_length=1)
+    image_ids: List[str] = Field(..., min_length=1, max_length=5)
     user_message: str
 
 
