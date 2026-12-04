@@ -36,6 +36,9 @@ HEAD = """
 <script>
 document.documentElement.lang = "zh-TW";
 document.documentElement.setAttribute("translate", "no");
+document.addEventListener("contextmenu", function (e) {
+  if (!e.target.closest("input,textarea,[contenteditable]")) e.preventDefault();
+}, true);
 (function () {
   function tab(name) {
     return function () {
@@ -143,6 +146,13 @@ html, body, gradio-app {background: var(--bg) !important;}
 #mm-box::before {content: ""; position: absolute; left: 12px; right: 12px; top: -30px; height: 30px; pointer-events: none;
                  background: linear-gradient(to bottom, transparent, var(--bg));}
 #mm-box textarea, #mm-box .full-container, #mm-box .upload-button {background: transparent !important; color: var(--ink) !important;}
+#mm-box textarea {padding-left: 16px !important; padding-right: 14px !important;}
+#mm-box .thumbnails {padding-left: 12px !important;}
+#input-col {background: transparent !important; border: none !important; box-shadow: none !important; padding: 0 !important; gap: 8px !important;}
+#quick-row {background: transparent !important; border: none !important; flex-wrap: wrap !important; gap: 8px !important; padding: 0 6px !important;}
+#quick-row .qbtn {flex: 0 0 auto !important; width: auto !important; min-width: 0 !important; max-width: 100% !important; border-radius: 999px !important;
+                  background: var(--card) !important; color: var(--ink) !important; border: 1px solid var(--line) !important; font-size: .9rem;}
+#quick-row .qbtn:hover {background: var(--cur) !important;}
 #mm-box .thumbnails, #mm-box .thumbnail-item {position: static !important;}
 .hist-row {gap: 4px !important; flex-wrap: nowrap !important;}
 .hist-row button {text-align: left; justify-content: flex-start; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;}
@@ -155,6 +165,10 @@ footer {display: none !important;}
 #chat .placeholder-content, #chat .placeholder {text-align: center;}
 #panel {background: var(--card); border: 1px solid var(--line); border-radius: 22px; padding: 10px 18px 18px;}
 #panel button[role="tab"] {font-weight: 500;}
+#panel {padding-bottom: 24px !important;}
+#panel > * {flex-shrink: 0 !important;}
+#panel .tabs, #panel .tabitem {overflow: visible !important; height: auto !important; max-height: none !important;}
+#confirm-btn {position: sticky; bottom: 12px; z-index: 5; margin-top: 12px; box-shadow: 0 4px 14px var(--shadow);}
 #panel .block, #panel .form {background: transparent !important;}
 #panel input:not([type=checkbox]):not([type=radio]), #panel textarea, #panel select, #panel .wrap-inner, #panel ul.options {background: var(--field) !important; color: var(--ink) !important;}
 #panel ul.options li {color: var(--ink) !important;}
@@ -194,6 +208,7 @@ footer {display: none !important;}
 /* 辨識結果每列太窄時換行，不要出現水平捲軸 */
 #panel .row {flex-wrap: wrap !important; overflow-x: hidden !important;}
 #panel .row > * {min-width: 110px !important;}
+#panel .row > .rm-btn {min-width: 84px !important; flex: 0 0 auto !important;}
 """
 DARK_VARS = """--bg:#1a1a1a; --ink:#ececec; --muted:#9e9e9e; --line:#333333; --card:#242424; --field:#2c2c2c;
   --side:#141414; --cur:#2f2f2f; --shadow:rgba(0,0,0,.45); color-scheme: dark;"""
@@ -227,7 +242,7 @@ def new_state():
     return {"sid": None, "revision": None, "scene": None, "scene_confirmed": False, "plan": None,
             "plan_started": False, "image_ids": [], "uploaded_key": None, "requirement": "",
             "pending": {}, "chat": [], "locations": {}, "ver": random.randint(0, 10**9),
-            "history": [], "usage": {}, "title": ""}
+            "history": [], "usage": {}, "title": "", "qs": [], "tmp": 0, "quick": []}
 
 
 def say(S, role, content):
@@ -246,6 +261,106 @@ def names(S):
         for x in (S["scene"] or {}).get(kind + "s", []):
             d[x[kind + "_id"]] = x.get("name") or x[kind + "_id"]
     return lambda i: esc(d.get(i, i))
+
+
+MANUAL = "使用者手動新增"  # 手動新增物品的備註；ID 以 new: 開頭，由後端確認時配發正式 ID
+
+
+def tmp_id(S, kind):
+    S["tmp"] = S.get("tmp", 0) + 1
+    return f"new:{kind}_{S['tmp']}"
+
+
+def uniq_name(S, kind, base):
+    key = "items" if kind == "item" else "regions"
+    used = {x["name"] for x in S["scene"][key]}
+    n = 1
+    while f"{base}{n}" in used:
+        n += 1
+    return f"{base}{n}"
+
+
+def drop_entity(S, kind, _id):
+    """刪除辨識結果中的物品／區域，並一併清掉指向它的空間關係、觀察位置與相關問題。"""
+    sc, key = S["scene"], ("items" if kind == "item" else "regions")
+    sc[key] = [x for x in sc[key] if x[kind + "_id"] != _id]
+    sc["relations"] = [r for r in sc.get("relations") or [] if r.get(kind + "_id") != _id]
+    if kind == "region":
+        for it in sc["items"]:
+            if it.get("observed_region_id") == _id:
+                it["observed_region_id"] = None
+    qs = []
+    for q in sc.get("questions") or []:
+        ids = q.get("related_ids") or []
+        new = [i for i in ids if i != _id]
+        if ids and not new:
+            continue
+        qs.append({**q, "related_ids": new})
+    sc["questions"] = qs
+    S["usage"].pop(_id, None)
+
+
+# ---------- 回覆選項按鈕（不必打特定句型）----------
+QN = 6
+YESNO = re.compile(r"是否|有沒有|有無|能否|可否|嗎|放得下|有空間")
+OPEN_Q = re.compile(r"哪(個|些|裡|邊)|替代|其他區域|改放")
+
+
+def make_quick(S):
+    """依目前狀態產生輸入框上方的選項：[{label, text, kind}]，kind=confirm 代表直接執行「確認辨識」。"""
+    sc = S.get("scene")
+    if not S.get("sid") or not sc:
+        return []
+    if not S["scene_confirmed"]:
+        return [{"label": "✅ 確認辨識並產生計畫", "text": "", "kind": "confirm"}]
+    items = {i["item_id"]: i["name"] for i in sc["items"]}
+    regs = {r["region_id"]: r for r in sc["regions"]}
+    out = []
+
+    def add(label, text=None):
+        text = label if text is None else text
+        if len(out) < QN and not any(o["text"] == text for o in out):
+            out.append({"label": label, "text": text, "kind": "text"})
+
+    qs = S.get("qs") or []
+    if qs:
+        if S.get("await_clarify"):
+            add("👍 沒問題，照目前設定", "沒問題")
+        before = len(out)
+        for q in qs:
+            for i in q.get("related_ids") or []:
+                if i in regs:
+                    add(f"{regs[i]['name']}可以用")
+                    add(f"{regs[i]['name']}不能用")
+                elif i in items and S.get("await_clarify"):
+                    add(f"{items[i]}每天用")
+                    add(f"{items[i]}很少用")
+        if len(out) == before and len(qs) == 1 and not S.get("await_clarify"):
+            t = qs[0]["text"]
+            if OPEN_Q.search(t):
+                for r in regs.values():
+                    if r["availability"] != "unavailable":
+                        add(f"{r['name']}可以用")
+            elif YESNO.search(t):
+                add("是的")
+                add("不是")
+                add("不確定")
+        return out
+    steps = (S.get("plan") or {}).get("steps", [])
+    for st in [x for x in steps if x["status"] != "completed"][:3]:
+        iid, tr = (st.get("item_ids") or [None])[0], st.get("target_region_id")
+        if iid in items and tr in regs:
+            add(f"↩ {items[iid]}放不下", f"{regs[tr]['name']}放不下{items[iid]}")
+    for name in list(items.values())[:3]:
+        add(f"📍 {name}在哪裡？", f"{name}在哪裡？")
+    return out
+
+
+def quick_updates(S):
+    opts = S["quick"] = make_quick(S)
+    return [gr.update(visible=bool(opts))] + [
+        gr.update(value=opts[i]["label"], visible=True) if i < len(opts) else gr.update(visible=False)
+        for i in range(QN)]
 
 
 TW = timezone(timedelta(hours=8))  # 台灣時間 UTC+8（無日光節約）
@@ -290,7 +405,10 @@ def parse_num(text, label, prev, maxv):
 def check_name(S, kind, _id, text):
     """名稱即時檢查，回傳 (名稱, 提醒)。"""
     s = (text or "").strip()
-    cur = find(S, kind, _id)["name"]
+    obj = find(S, kind, _id)
+    if obj is None:  # 該列剛被刪除
+        return s, None
+    cur = obj["name"]
     if not s:
         return cur, "名稱不能空白，已還原。"
     if len(s) > 30:
@@ -363,7 +481,7 @@ def scene_md(S):
            "**物品**　" + "、".join(esc(i["name"]) + ("❓" if i["needs_confirmation"] else "") for i in sc["items"])]
     if sc.get("questions"):
         out += ["", "**想請你確認**"] + [f"- {esc(q['text'])}" for q in sc["questions"]]
-    out += ["", "👉 請到右側「辨識結果」檢查，沒問題就按「確認辨識並產生計畫」。"]
+    out += ["", "👉 請到右側「辨識結果」檢查（可新增或刪除辨識錯的項目），沒問題就按「確認辨識並產生計畫」，或直接按輸入框上方的按鈕。"]
     return "\n".join(out)
 
 
@@ -383,8 +501,6 @@ def explain(S, e):
     if e.code == "REQUEST_IN_PROGRESS":
         return "⏳ 上一次操作仍在處理中，請稍候再試一次。"
     if e.http in (429, 503):
-        if not e.retryable:
-            return f"⚠️ {esc(e.code)}：{esc(e.message)}"
         w = f"約 {e.retry_after} 秒" if e.retry_after else "一小段時間"
         return f"⚠️ 服務忙碌或暫時無法使用（{esc(e.code)}）。請等待{w}後再試（會沿用原請求）。"
     if e.http == 404:
@@ -414,25 +530,67 @@ def grammar_hint(S):
             f"目前的物品：{'、'.join(its)}\n\n目前的區域：{'、'.join(rgs)}")
 
 
+NO_REQ = re.compile(r"^(沒問題|沒有|沒了|沒有特別.*|無|不用|不需要|都可以|都行|ok|好|好的|可以)[。.!！\s]*$", re.I)
+
+
+def _subseq(a, b):
+    it = iter(b)
+    return all(c in it for c in a)
+
+
+def resolve_aliases(S, text):
+    """把簡寫對應成辨識結果的完整名稱（筆電→黑色筆記型電腦、白色桌面→白色桌面區域）。
+    只在「簡寫恰好對得上一個名稱」且不與已完整寫出的名稱重疊時才替換；對不上就保持原樣。"""
+    sc = S["scene"] or {}
+    all_names = [x["name"] for x in sc.get("items", []) + sc.get("regions", [])]
+    for full in sorted(all_names, key=len, reverse=True):
+        if full in text:
+            continue
+        spans = [(m.start(), m.end()) for o in all_names if o in text for m in re.finditer(re.escape(o), text)]
+        done = False
+        for n in range(len(full) - 1, 1, -1):
+            for i in range(len(text) - n + 1):
+                w = text[i:i + n]
+                if any(i < e and i + n > st for st, e in spans):
+                    continue
+                if _subseq(w, full) and sum(_subseq(w, o) for o in all_names) == 1:
+                    text, done = text[:i] + full + text[i + n:], True
+                    break
+            if done:
+                break
+    return text
+
+
+def normalize_reply(S, text):
+    """送給後端前：「沒問題」→ 依常用勾選補成合法句；其餘做簡稱對應。"""
+    waiting, S["await_clarify"] = S.pop("await_clarify", False), False
+    if waiting and NO_REQ.match(text.strip()):
+        its = S["scene"]["items"]
+        return "，".join(f"{i['name']}{'每天用' if S['usage'].get(i['item_id']) else '很少用'}" for i in its)
+    return resolve_aliases(S, text)
+
+
 def apply_agent(S, res):
     st, p = res["status"], res.get("plan")
     if p is not None:
         S["plan"] = p
-    if st == "plan_ready":
         S["goto"] = "todo"
-    S["plan_started"] = S["plan"] is not None
+    if st != "failed":
+        S["plan_started"] = True
     msg = esc(res.get("message"))
+    S["qs"] = list(res.get("questions") or []) if st == "needs_input" else []
     if st == "needs_input":
         qs = "\n".join(f"- {esc(q['text'])}" for q in res.get("questions", []))
         hint = grammar_hint(S) if any(q["text"].startswith("請釐清「") for q in res.get("questions", [])) else ""
-        return f"{msg}\n\n{qs}{hint}\n\n直接在下方回答即可。"
+        S["await_clarify"] = bool(hint)
+        return f"{msg}\n\n{qs}{hint}\n\n直接在下方回答，或按輸入框上方的選項即可。"
     if st == "plan_ready":
-        return f"✅ 計畫已更新（v{p['plan_version']}）：{msg}\n\n步驟在右側「待辦清單」。"
+        return f"✅ 計畫已更新（v{p['plan_version']}）：{msg}\n\n步驟在右側「待辦清單」。有放不下或想查位置，可按輸入框上方的選項。"
     if st == "answered":
         loc = res.get("location")
         if loc:
-            return f"📍 **最後確認位置**：{names(S)(loc['region_id'])}（{esc(fmt_time(loc['confirmed_at']))}）"
-        return msg
+            return f"{msg}\n\n📍 **最後確認位置**：{names(S)(loc['region_id'])}（{esc(fmt_time(loc['confirmed_at']))}）"
+        return f"{msg}\n\n_（沒有已確認位置；文字中若出現位置，僅為建議，並非實際位置）_"
     e = res.get("error") or {}
     hint = "可再送出一次重試" if e.get("retryable") else "此錯誤不建議直接重試"
     return f"⚠️ 本輪未完成：{msg}\n\n原因：{esc(e.get('code'))}（{hint}）。已保存的進度不受影響。"
@@ -515,6 +673,7 @@ def reload_session(S):
     S["scene_confirmed"] = bool((r.get("scene") or {}).get("confirmed"))
     S["plan"] = r.get("current_plan")
     S["plan_started"] = bool(S["plan"])
+    S["qs"] = list(r.get("pending_questions") or [])
     S["locations"] = {x["item_id"]: x for x in r.get("locations", [])}
     photos, missing = restore_photos(S, r.get("images", []))
     msgs, chat, placed = r.get("messages") or [], [], False
@@ -527,12 +686,6 @@ def reload_session(S):
     if not placed and saved is None:
         chat += [{"role": "user", "content": {"path": p}} for p in photos]
     S["chat"] = saved if saved is not None else chat
-    visible_replies = "\n".join(m["content"] for m in S["chat"]
-                                if m["role"] == "assistant" and isinstance(m["content"], str))
-    outstanding = [esc(q["text"]) for q in r.get("pending_questions", []) if esc(q["text"]) not in visible_replies]
-    if outstanding:
-        questions = "\n".join(f"- {text}" for text in outstanding)
-        say(S, "assistant", f"尚待確認的事項\n\n{questions}")
     first = next((m["text"] for m in msgs if m["role"] == "user"), S["requirement"])
     S["requirement"] = re.split(r"\s*【房間資料】", first)[0].strip() if first else first  # 房間資料不混入 /plans
     if missing and saved is None:
@@ -582,6 +735,8 @@ def h_chat(S, mm, room):
         check_files(files)
         if not text:
             raise Notice("請再描述一下需求（例如哪些東西太擋路、哪些要放指定位置）。")
+    elif not S["scene_confirmed"]:
+        raise Notice("請先到右側「辨識結果」檢查，並按「確認辨識並產生計畫」。")
     elif files:
         raise Notice("目前不支援在分析後增補照片；要重來請按右上角「新對話」。")
 
@@ -611,11 +766,14 @@ def h_chat(S, mm, room):
         S["usage"] = default_usage(S["scene"], room[4])
         S["orig_conf"] = confirm_ids(S["scene"])
         return scene_md(S)
-    result = call(S, "message", "POST", f"/sessions/{S['sid']}/messages",
-                  {"expected_revision": S["revision"], "user_message": text})
-    if result["status"] == "failed" and (result.get("error") or {}).get("retryable"):
-        S["keep_text"] = text
-    return apply_agent(S, result)
+    text = normalize_reply(S, text)
+    if not S["plan_started"]:
+        msg = "，".join(x for x in (S["requirement"], text, usage_text(S)) if x)
+        S["usage_sent"] = dict(S["usage"])
+        return apply_agent(S, call(S, "plan", "POST", f"/sessions/{S['sid']}/plans",
+                                   {"expected_revision": S["revision"], "user_message": msg}))
+    return apply_agent(S, call(S, "message", "POST", f"/sessions/{S['sid']}/messages",
+                               {"expected_revision": S["revision"], "user_message": text}))
 
 
 def confirm_ids(sc):
@@ -648,7 +806,7 @@ def finish(S, before, box):
             h["ts"] = time.time()
     save_chat(S)
     goto = S.pop("goto", None)
-    return (S, S["chat"], box, gr.Tabs(selected=goto) if goto else gr.update(), *render(S), S["history"])
+    return (S, S["chat"], box, gr.Tabs(selected=goto) if goto else gr.update(), *render(S), S["history"], *quick_updates(S))
 
 
 def chat_send(S, mm, *room):
@@ -712,16 +870,46 @@ def h_confirm(S):
         raise Notice(m or "請先分析照片。")
     if S["plan_started"]:
         raise Notice("已建立計畫，辨識不能再修改；請用對話回報調整。")
-    if not S["scene_confirmed"]:
-        pending = sum(x["needs_confirmation"] for x in S["scene"]["items"] + S["scene"]["regions"])
-        r = call(S, "confirm", "PUT", f"/sessions/{S['sid']}/scene/confirmation",
-                 {"expected_revision": S["revision"], "scene": clean_questions(S["scene"])})
-        S["scene"], S["scene_confirmed"] = r["scene"], True
-        notice = f"（有 {pending} 項待確認，可在對話中補充）" if pending else ""
-        say(S, "assistant", f"✅ 辨識已送出{notice}，正在產生計畫…")
+    sc = S["scene"]
+    if not sc["regions"] or not sc["items"]:
+        gr.Warning("至少要有一個收納區域和一件物品")
+        raise Notice("⚠️ 至少要有一個收納區域和一件物品才能產生計畫，請到「辨識結果」用「＋ 新增」補上。")
+    unk = [esc(r["name"]) for r in sc["regions"] if r["availability"] == "unknown"]
+    if unk:
+        gr.Warning("還有區域的可用狀態是「未知」")
+        raise Notice(f"⚠️ 這些區域的可用狀態還是「未知」：{'、'.join(unk)}。請到「辨識結果」改選「可用」或「不可用」。")
+    bad = [esc(x["name"]) for x in sc["regions"] + sc["items"] if x["needs_confirmation"]]
+    if bad:
+        gr.Warning(f"還有 {len(bad)} 項沒勾「已確認」")
+        raise Notice(f"⚠️ 還有 {len(bad)} 項沒勾「已確認」：{'、'.join(bad)}。請全部檢查並勾選後才能繼續（沒勾的項目下方有紅字提醒）。")
+    by_name = {i["name"]: bool(S["usage"].get(i["item_id"])) for i in sc["items"]}  # 新增物品的暫時 ID 會被換掉
+    r = call(S, "confirm", "PUT", f"/sessions/{S['sid']}/scene/confirmation",
+             {"expected_revision": S["revision"], "scene": clean_questions(S["scene"])})
+    S["scene"], S["scene_confirmed"] = r["scene"], True
+    S["usage"] = {i["item_id"]: by_name.get(i["name"], False) for i in S["scene"]["items"]}
+    S["usage_sent"] = dict(S["usage"])
+    say(S, "assistant", "✅ 辨識已確認，正在產生計畫…")
     msg = "，".join(x for x in (S["requirement"].strip(), usage_text(S)) if x)
     return apply_agent(S, call(S, "plan", "POST", f"/sessions/{S['sid']}/plans",
                                {"expected_revision": S["revision"], "user_message": msg}))
+
+
+def h_usage_update(S):
+    if m := need(S, True):
+        raise Notice(m)
+    if not S["plan_started"]:
+        raise Notice("目前還沒有計畫，請先回答 AI 的問題；常用設定會一起送出。")
+    old, new = S.get("usage_sent", {}), S["usage"]
+    parts = [f"{i['name']}{'每天用' if new.get(i['item_id']) else '很少用'}"
+             for i in S["scene"]["items"] if bool(old.get(i["item_id"])) != bool(new.get(i["item_id"]))]
+    if not parts:
+        raise Notice("常用設定沒有變更。")
+    msg = "，".join(parts)
+    say(S, "assistant", f"已送出常用變更：{msg}，正在更新計畫…")
+    res = call(S, "message", "POST", f"/sessions/{S['sid']}/messages",
+               {"expected_revision": S["revision"], "user_message": msg})
+    S["usage_sent"] = dict(new)
+    return apply_agent(S, res)
 
 
 def h_complete(S, sel):
@@ -886,23 +1074,20 @@ def region_row(S, r, locked):
         nm = gr.Textbox(value=r["name"], label="區域名稱", scale=3, max_lines=1, interactive=not locked)
         av = gr.Dropdown(AVAIL_CH, value=AVAIL.get(r["availability"], "未知"), label="可用狀態", scale=2,
                          interactive=not locked)
+        if not locked:
+            rm = gr.Button("🗑 刪除", size="sm", scale=0, min_width=84, elem_classes="rm-btn")
     with gr.Row():
-        can = True  # 可反覆勾選；h_confirm 會擋住未勾項目，不會送出不合法的 scene
-        ok = gr.Checkbox(value=(not r["needs_confirmation"]) if can else True, label="已確認",
-                         interactive=(not locked) and can, scale=1, min_width=100)
-    wn = gr.Markdown(warn_text("region", r), visible=bool(warn_text("region", r))) if (not locked and can) else None
+        ok = gr.Checkbox(value=not r["needs_confirmation"], label="已確認",
+                         interactive=not locked, scale=1, min_width=100)
+    wn = gr.Markdown(warn_text("region", r), visible=bool(warn_text("region", r))) if not locked else None
     with gr.Row():
         boxes = [gr.Textbox(value=fmt((r.get("dimensions") or {}).get(key)), label=f"{lab} (cm)", placeholder="未知",
                             max_lines=1, interactive=not locked, scale=1) for key, lab in DIMS]
 
     def on_avail(S, v, rid=rid):
         reg = find(S, "region", rid)
-        if not can:  # 原本已確認的區域：可改可用／不可用，但不能退回「未知」（後端會 422）
-            if v == "未知":
-                gr.Warning("這個區域已確認過，不能改回「未知」。")
-                return gr.update(value=AVAIL.get(reg["availability"], "未知"))
-            reg["availability"] = AVAIL_REV[v]
-            return gr.update()
+        if reg is None:
+            return gr.update(), gr.update()
         reg["availability"] = AVAIL_REV[v]
         if reg["availability"] == "unknown":  # scene.py：未知狀態必須標示需確認
             reg["needs_confirmation"] = True
@@ -911,6 +1096,8 @@ def region_row(S, r, locked):
 
     def on_dim(S, text, rid, key, lab):
         reg = find(S, "region", rid)
+        if reg is None:
+            return text
         dims = reg.setdefault("dimensions", {})
         v, msg = parse_num(text, f"{reg['name']}的{lab}", dims.get(key), 5000)
         if msg:
@@ -920,6 +1107,8 @@ def region_row(S, r, locked):
 
     def on_ok(S, v, rid=rid):
         reg = find(S, "region", rid)
+        if reg is None:
+            return gr.update(), gr.update()
         if v and reg["availability"] == "unknown":
             gr.Warning("可用狀態是「未知」時不能勾已確認，請先選「可用」或「不可用」。")
             reg["needs_confirmation"] = True
@@ -927,10 +1116,19 @@ def region_row(S, r, locked):
         reg["needs_confirmation"] = not v
         return gr.update(), warn_update("region", reg)
 
+    def on_del(S, rid=rid):
+        x = find(S, "region", rid)
+        if x:
+            drop_entity(S, "region", rid)
+            gr.Info(f"已刪除區域「{x['name']}」")
+        S["ver"] += 1
+        return S, str(S["ver"])
+
     if not locked:
-        av.input(on_avail, [state, av], [ok, wn] if can else [av], show_progress="hidden")
-        if can:
-            ok.input(on_ok, [state, ok], [ok, wn], show_progress="hidden")
+        av.input(on_avail, [state, av], [ok, wn], show_progress="hidden")
+        ok.input(on_ok, [state, ok], [ok, wn], show_progress="hidden")
+        rm.click(None, None, None, js=BLUR_JS)
+        rm.click(on_del, [state], [state, ver], show_progress="hidden")
     for box, (key, lab) in zip(boxes, DIMS):
         fn = lambda S, t, rid=rid, key=key, lab=lab: on_dim(S, t, rid, key, lab)
         box.blur(fn, [state, box], box, show_progress="hidden")
@@ -945,42 +1143,73 @@ def item_row(S, it, locked):
         nm = gr.Textbox(value=it["name"], label="物品名稱", scale=3, max_lines=1, interactive=not locked)
         ob = gr.Dropdown(regs, value=it.get("observed_region_id"), label="照片中的位置", scale=3,
                          interactive=not locked)
+        if not locked:
+            rm = gr.Button("🗑 刪除", size="sm", scale=0, min_width=84, elem_classes="rm-btn")
     with gr.Row():
-        fav = gr.Checkbox(value=bool(S["usage"].get(iid)), label="常用（經常拿取）", interactive=not locked, scale=1,
-                          min_width=140)
-        can = True
-        ok = gr.Checkbox(value=(not it["needs_confirmation"]) if can else True, label="已確認",
-                         interactive=(not locked) and can, scale=1, min_width=100)
-    wn = gr.Markdown(warn_text("item", it), visible=bool(warn_text("item", it))) if (not locked and can) else None
+        fav = gr.Checkbox(value=bool(S["usage"].get(iid)), label="常用（經常拿取）", interactive=True, scale=1,
+                          min_width=140)  # 確認後仍可調整，改完按下方按鈕更新計畫
+        ok = gr.Checkbox(value=not it["needs_confirmation"], label="已確認",
+                         interactive=not locked, scale=1, min_width=100)
+    wn = gr.Markdown(warn_text("item", it), visible=bool(warn_text("item", it))) if not locked else None
     if it.get("observation"):
-        gr.Markdown(f"<small style='color:#9a958a'>AI 觀察：{esc(it['observation'])}</small>")
+        tag = "備註" if it["observation"] == MANUAL else "AI 觀察"
+        gr.Markdown(f"<small style='color:#9a958a'>{tag}：{esc(it['observation'])}</small>")
 
     def on_name(S, text, iid=iid):
         v, msg = check_name(S, "item", iid, text)
+        x = find(S, "item", iid)
         if msg:
             gr.Warning(msg)
-        else:
-            find(S, "item", iid)["name"] = v
+        elif x:
+            x["name"] = v
         return v
 
     def on_obs(S, v, iid=iid):
-        find(S, "item", iid)["observed_region_id"] = v
+        x = find(S, "item", iid)
+        if x:
+            x["observed_region_id"] = v
 
     def on_ok(S, v, iid=iid):
         x = find(S, "item", iid)
+        if x is None:
+            return gr.update()
         x["needs_confirmation"] = not v
         return warn_update("item", x)
 
     def on_fav(S, v, iid=iid):
         S["usage"][iid] = bool(v)
 
+    def on_del(S, iid=iid):
+        x = find(S, "item", iid)
+        if x:
+            drop_entity(S, "item", iid)
+            gr.Info(f"已刪除物品「{x['name']}」")
+        S["ver"] += 1
+        return S, str(S["ver"])
+
     fav.input(on_fav, [state, fav], None, show_progress="hidden")
     nm.blur(on_name, [state, nm], nm, show_progress="hidden")
     nm.submit(on_name, [state, nm], nm, show_progress="hidden")
     ob.input(on_obs, [state, ob], None, show_progress="hidden")
-    if not locked and can:
+    if not locked:
         ok.input(on_ok, [state, ok], wn, show_progress="hidden")
+        rm.click(None, None, None, js=BLUR_JS)
+        rm.click(on_del, [state], [state, ver], show_progress="hidden")
     return ob
+
+
+def add_entity(S, kind):
+    """新增一列空白的區域／物品；ID 先用 new: 開頭的暫時 ID，確認時由後端配發正式 ID。"""
+    sc = S["scene"]
+    if kind == "region":
+        sc["regions"].append({"region_id": tmp_id(S, "region"), "name": uniq_name(S, "region", "新區域"),
+                              "availability": "available", "needs_confirmation": False,
+                              "dimensions": {"width_cm": None, "depth_cm": None, "height_cm": None}})
+    else:
+        sc["items"].append({"item_id": tmp_id(S, "item"), "name": uniq_name(S, "item", "新物品"),
+                            "observed_region_id": None, "observation": MANUAL, "needs_confirmation": False})
+    S["ver"] += 1
+    return S, str(S["ver"])
 
 
 # ---------- 介面 ----------
@@ -988,7 +1217,7 @@ GREETING = ("### 你好，今天想整理哪裡？\n\n"
             "按下方輸入框左邊的迴紋針上傳房間照片，再說說你的需求。\n\n"
             "<small>照片請拍到書桌、書架、抽屜等收納空間</small>")
 
-with gr.Blocks(title="幫我整理 Help Me Tidy") as demo:
+with gr.Blocks(title="Help me tidy") as demo:
     state = gr.State(new_state())
     history = gr.BrowserState([], storage_key="tidy_history", secret="help-me-tidy-demo")  # 對話紀錄存在這個瀏覽器
     ver = gr.Textbox(visible=False)
@@ -1017,8 +1246,12 @@ with gr.Blocks(title="幫我整理 Help Me Tidy") as demo:
         with gr.Column(scale=6, elem_id="chat-col"):
             chat = gr.Chatbot(height="calc(100vh - 150px)", show_label=False, elem_id="chat", placeholder=GREETING,
                           group_consecutive_messages=False)
-            mm = gr.MultimodalTextbox(show_label=False, file_types=["image"], file_count="multiple", lines=1, max_lines=6,
-                                      placeholder="描述你的需求，例如：課本不要放抽屜，水壺每天用", elem_id="mm-box")
+            with gr.Column(elem_id="input-col"):
+                with gr.Row(visible=False, elem_id="quick-row") as qrow:
+                    qb = [gr.Button("", visible=False, size="sm", elem_classes="qbtn") for _ in range(QN)]
+                mm = gr.MultimodalTextbox(show_label=False, file_types=["image"], file_count="multiple", lines=1,
+                                          max_lines=6, placeholder="描述你的需求，例如：課本不要放抽屜，水壺每天用",
+                                          elem_id="mm-box")
         with gr.Column(scale=5, elem_id="panel"):
             with gr.Tabs() as tabs:
                 with gr.Tab("房間資料", id="room"):
@@ -1039,29 +1272,41 @@ with gr.Blocks(title="幫我整理 Help Me Tidy") as demo:
                             gr.Markdown("尚無資料。\n\n在左側上傳房間照片並送出後，AI 辨識的結果會顯示在這裡，你可以修改再確認。")
                             return
                         locked = S["scene_confirmed"]
-                        gr.Markdown("✅ 已確認。要改物品名稱請到「物品位置」。" if locked
-                                    else "檢查 AI 看到的內容，錯的直接改，改完即時生效。")
+                        gr.Markdown("✅ 已確認。物品名稱請到「物品位置」修改；「常用」仍可調整，改完按最下方按鈕更新計畫。" if locked
+                                    else "檢查 AI 看到的內容，錯的直接改，辨識漏掉或多出來的可以新增／刪除，改完即時生效。")
                         if sc.get("questions") and not locked:
                             gr.Markdown("**AI 想請你確認**\n" + "\n".join(f"- {esc(q['text'])}" for q in sc["questions"]))
                         gr.Markdown("#### 收納區域")
                         rboxes = [region_row(S, r, locked) for r in sc["regions"]]
+                        if not locked:
+                            ar = gr.Button("＋ 新增區域", size="sm")
+                            ar.click(None, None, None, js=BLUR_JS)
+                            ar.click(lambda S: add_entity(S, "region"), [state], [state, ver], show_progress="hidden")
                         gr.Markdown("#### 物品")
                         idds = [item_row(S, it, locked) for it in sc["items"]]
+                        if not locked:
+                            ai = gr.Button("＋ 新增物品", size="sm")
+                            ai.click(None, None, None, js=BLUR_JS)
+                            ai.click(lambda S: add_entity(S, "item"), [state], [state, ver], show_progress="hidden")
                         for r, rbox in zip(sc["regions"], rboxes):
                             def on_rname(S, text, rid=r["region_id"], n=len(idds)):
                                 v, msg = check_name(S, "region", rid, text)
                                 if msg:
                                     gr.Warning(msg)
-                                else:
+                                elif find(S, "region", rid):
                                     find(S, "region", rid)["name"] = v
                                 regs = [(x["name"], x["region_id"]) for x in S["scene"]["regions"]]
                                 return (v, *[gr.update(choices=regs) for _ in range(n)])  # 只更新下拉，不重繪表單
                             rbox.blur(on_rname, [state, rbox], [rbox, *idds], show_progress="hidden")
                             rbox.submit(on_rname, [state, rbox], [rbox, *idds], show_progress="hidden")
                         if not locked:
-                            b = gr.Button("確認辨識並產生計畫", variant="primary")
+                            b = gr.Button("確認辨識並產生計畫", variant="primary", elem_id="confirm-btn")
                             b.click(None, None, None, js=BLUR_JS)
                             b.click(panel(h_confirm), [state], common, trigger_mode="once")
+                        else:
+                            b2 = gr.Button("套用常用變更並更新計畫", variant="primary", elem_id="confirm-btn")
+                            b2.click(None, None, None, js=BLUR_JS)
+                            b2.click(panel(h_usage_update), [state], common, trigger_mode="once")
                 with gr.Tab("待辦清單", id="todo"):
                     plan_info = gr.Markdown("_尚無計畫。確認辨識結果後，AI 會產生整理步驟。_")
                     todo = gr.CheckboxGroup(choices=[], label="整理步驟（整理好一項就勾一項，可以跳著勾）", elem_id="todo")
@@ -1094,7 +1339,7 @@ with gr.Blocks(title="幫我整理 Help Me Tidy") as demo:
 
     b_help = gr.Button("?", elem_id="help-btn")
 
-    common = [state, chat, mm, tabs, plan_info, todo, remind, plan_table, meta, ver, history]
+    common = [state, chat, mm, tabs, plan_info, todo, remind, plan_table, meta, ver, history, qrow, *qb]
     room_in = [r_l, r_w, r_h, r_fixed, r_fav, r_other]
 
     # 房間大小：離開欄位（或按 Enter）即檢查
@@ -1106,6 +1351,22 @@ with gr.Blocks(title="幫我整理 Help Me Tidy") as demo:
             return fmt(v)
         box.blur(fix_room, box, box)
         box.submit(fix_room, box, box)
+
+    def qclick(i):
+        def fn(S, cur, *room):
+            opts = S.get("quick") or []
+            if i >= len(opts):
+                return finish(S, sig(S), gr.update())
+            o = opts[i]
+            if o["kind"] == "confirm":
+                return panel(h_confirm)(S)
+            out = list(chat_send(S, {"text": o["text"], "files": []}, *room))
+            out[2] = cur  # 輸入框維持使用者原本打的內容
+            return tuple(out)
+        return fn
+
+    for i, b in enumerate(qb):
+        b.click(qclick(i), [state, mm, *room_in], common, trigger_mode="once")
 
     mm.submit(chat_send, [state, mm, *room_in], common, trigger_mode="once")
     b_done.click(panel(h_complete), [state, todo], common, trigger_mode="once")
