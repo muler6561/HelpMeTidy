@@ -125,6 +125,29 @@ document.addEventListener("contextmenu", function (e) {
     if (!get(0)) { next(1); } else { render(); }
   };
 })();
+(function () {
+  var MSG = ["嗨～歡迎來到 Help me tidy！📦✨", "把房間照片交給我，我來幫你規劃～",
+             "一步一步來，整理完會很有成就感喔！💪", "今天想整理哪裡呢？",
+             "放不下也沒關係，回報我就會幫你調整～", "辛苦了，記得喝口水休息一下 ☕"];
+  var n = 0, timer = null;
+  function say(text, ms) {
+    var m = document.querySelector('.mascot'); if (!m) return;
+    var b = m.querySelector('.mascot-say'); if (!b) return;
+    b.textContent = text; b.classList.add('show');
+    m.classList.remove('hop'); void m.offsetWidth; m.classList.add('hop');
+    clearTimeout(timer); timer = setTimeout(function () { b.classList.remove('show'); }, ms || 3500);
+  }
+  document.addEventListener('click', function (e) {
+    if (e.target.closest && e.target.closest('.mascot')) say(MSG[n++ % MSG.length]);
+  });
+  var tries = 0, iv = setInterval(function () {
+    tries++;
+    if (document.querySelector('.mascot')) {
+      clearInterval(iv);
+      setTimeout(function () { say("歡迎！點點我打招呼～", 4000); }, 600);
+    } else if (tries > 40) clearInterval(iv);
+  }, 250);
+})();
 </script>
 """
 
@@ -143,8 +166,10 @@ CSS = """
        --obs-bg:#fff4dc; --tip-bg:linear-gradient(135deg,#fff3c4,#ffe29a); --tip-ink:#6b4a00;
        --warn-bg:#fff0d9; --warn-ink:#b4430d; --del-bg:#ffe0dc; --del-ink:#c2410c; --panel-solid:#fff4e8;
        --btn-grad:linear-gradient(135deg,#ff9a4d,#f4672e); --btn-ink:#fff; --btn-glow:rgba(244,103,46,.30);
+       --bad-bg:#ffe1e1; --bad-ink:#c0392b; --bad-line:rgba(224,70,70,.55);
        --qok-bg:#d9f7e6; --qok-ink:#1f7a4d; --qok-line:rgba(60,190,120,.50);
-       --pill-bg:linear-gradient(135deg,#fff1e2,#ffe3c9); --pill-cur:linear-gradient(135deg,#ffe9b0,#ffd0a8);}
+       --pill-bg:linear-gradient(135deg,#fff1e2,#ffe3c9); --pill-cur:linear-gradient(135deg,#ffe9b0,#ffd0a8);
+       --red-bg:#ffd9d9; --red-ink:#b91c1c; --red-line:#e53935;}
 /*DARK*/
 body, .gradio-container {background: var(--bg) !important; color: var(--ink);}
 html, body, gradio-app {background: var(--bg) !important;}
@@ -238,7 +263,9 @@ DARK_VARS = """--bg:#231b32; --ink:#f3ecf6; --muted:#b5a8bb; --accent:#ff9b6b; -
   --warn-bg:#423321; --warn-ink:#fcd34d; --del-bg:#5a2d3a; --del-ink:#ffb3b8; --panel-solid:#2c243b;
   --btn-grad:linear-gradient(135deg,#ff7b54,#ffb26b); --btn-ink:#2b1608; --btn-glow:rgba(255,150,90,.45);
   --qok-bg:#1e463a; --qok-ink:#4ade80; --qok-line:rgba(74,222,128,.55);
+  --bad-bg:#4a2230; --bad-ink:#ff9aa2; --bad-line:rgba(255,120,130,.60);
   --pill-bg:linear-gradient(135deg,#3a2f4d,#33293f); --pill-cur:linear-gradient(135deg,#5a4630,#4a3a3a);
+  --red-bg:#5a1f26; --red-ink:#ffb4b4; --red-line:#ff5c5c;
   color-scheme: dark;"""
 CSS = CSS.replace("/*DARK*/", "@media (prefers-color-scheme: dark) {:root {" + DARK_VARS + "}}\n"
                   ".dark, .dark body, .dark .gradio-container {" + DARK_VARS + "}\n"
@@ -247,7 +274,7 @@ CSS = CSS.replace("/*DARK*/", "@media (prefers-color-scheme: dark) {:root {" + D
 
 WARM_CSS = """
 html {background: transparent !important;}
-html body {background: var(--grad) !important; background-attachment: fixed !important; background-color: var(--bg) !important; min-height: 100vh;}
+html body {background: var(--grad) !important; background-color: var(--bg) !important; min-height: 100vh;}
 html body gradio-app, html body .gradio-container, html body .gradio-container .app, html body .gradio-container main {
   background: transparent !important;}
 #mm-box::before {display: none !important;}
@@ -257,9 +284,9 @@ html body gradio-app, html body .gradio-container, html body .gradio-container .
 .brand-row img {width: 46px; height: auto; filter: drop-shadow(0 2px 4px var(--shadow));}
 .brand-name {font-size: 1.4rem; font-weight: 800; color: var(--ink); white-space: nowrap;}
 .brand-sub {font-size: .9rem; color: var(--muted); margin-top: 4px;}
-.mascot {margin-top: 24px; text-align: center;}
+.mascot {margin-top: 16px; text-align: center;}
 .mascot-wrap {margin-top: auto !important;}
-.mascot img {width: 100%; max-width: 210px; height: auto; animation: bob 3s ease-in-out infinite; filter: drop-shadow(0 8px 14px var(--shadow));}
+.mascot img {width: 100%; max-width: 120px; height: auto; animation: bob 3s ease-in-out infinite; filter: drop-shadow(0 8px 14px var(--shadow));}
 @keyframes bob {0%,100% {transform: translateY(0);} 50% {transform: translateY(-5px);}}
 button.primary {background: var(--btn-grad) !important; color: var(--btn-ink) !important;
                 border: none !important; border-radius: 20px !important; box-shadow: 0 6px 18px var(--btn-glow);}
@@ -271,7 +298,7 @@ button.primary {background: var(--btn-grad) !important; color: var(--btn-ink) !i
 #mm-box {border-radius: 28px !important; box-shadow: 0 6px 24px var(--shadow) !important;}
 #chat .bot, #chat .message.bot {border-radius: 22px !important; box-shadow: 0 4px 16px var(--shadow) !important;}
 #chat .user, #chat .message.user {background: var(--cur) !important; border-radius: 22px !important;}
-#panel {background: var(--card) !important; backdrop-filter: blur(10px); border-radius: 26px !important;
+#panel {background: var(--card) !important; border-radius: 26px !important;
         box-shadow: 0 8px 28px var(--shadow);}
 #panel button[role="tab"].selected {color: var(--accent) !important; border-color: var(--accent) !important;}
 #panel input:not([type=checkbox]):not([type=radio]), #panel textarea, #panel .wrap-inner {border-radius: 14px !important;}
@@ -292,6 +319,22 @@ button.primary {background: var(--btn-grad) !important; color: var(--btn-ink) !i
 .badge-ok label:has(input:checked) {background: var(--ok-bg); color: var(--ok-ink); border-color: transparent;}
 .badge-fav label:has(input:checked)::before {content: "⭐";} .badge-ok label:has(input:checked)::before {content: "✓";}
 .badge-ok label:has(input:disabled) {cursor: default;}
+#panel .badge-ok label:not(:has(input:checked)) {background: var(--red-bg) !important; color: var(--red-ink) !important;
+    border: 2px solid var(--red-line) !important; box-shadow: 0 0 10px color-mix(in srgb, var(--red-line) 45%, transparent);}
+#panel .badge-ok label:not(:has(input:checked))::before {content: "!"; font-weight: 900;}
+.tidy-card:has(.badge-ok input:not(:checked)) {border-color: var(--bad-line) !important;
+    box-shadow: 0 0 0 1px var(--bad-line), 0 4px 16px var(--shadow) !important;}
+.mascot-wrap {position: fixed !important; left: 14px; bottom: 12px; z-index: 30; width: auto !important; min-width: 0 !important;
+    margin: 0 !important; padding: 0 !important; background: transparent !important; border: none !important;}
+.mascot {position: relative; width: 84px; margin: 0; cursor: pointer; user-select: none; -webkit-tap-highlight-color: transparent;}
+.mascot img {width: 84px; max-width: 84px;}
+.mascot-say {position: absolute; left: 0; bottom: 92px; width: max-content; max-width: 190px; white-space: normal;
+    opacity: 0; transform: translateY(6px) scale(.92); transform-origin: 20px 100%; pointer-events: none;
+    transition: opacity .2s ease, transform .2s ease; line-height: 1.4;}
+.mascot-say.show {opacity: 1; transform: none;}
+.mascot.hop img {animation: hop .55s ease;}
+@keyframes hop {0% {transform: translateY(0);} 30% {transform: translateY(-16px) rotate(-6deg);}
+                60% {transform: translateY(0) rotate(4deg);} 100% {transform: none;}}
 
 /* ===== 精緻按鈕 ===== */
 button.primary {border-radius: 999px !important; position: relative; overflow: visible !important; font-weight: 700 !important;
@@ -320,19 +363,29 @@ button.secondary:hover {transform: translateY(-1px); box-shadow: 0 6px 14px var(
 #panel button[role="tab"] {border-radius: 999px !important; padding: 6px 16px !important; border-bottom: none !important;}
 #panel button[role="tab"].selected {background: var(--cur) !important;}
 .mascot-say {display: inline-block; margin: 0 0 4px 4px; padding: 6px 14px; border-radius: 18px 18px 18px 4px;
-    background: var(--tip-bg); color: var(--tip-ink); font-weight: 700; font-size: .95rem; box-shadow: 0 4px 12px var(--shadow);}
+    background: var(--tip-bg); color: var(--tip-ink); font-weight: 700; font-size: .82rem; box-shadow: 0 4px 12px var(--shadow);}
 .mascot {text-align: left;}
 .mascot img {display: block; margin: 0 auto;}
-.warn {background: var(--warn-bg); color: var(--warn-ink); border: 1px solid var(--line); border-radius: 14px;
-       padding: 8px 12px; font-size: .88rem; line-height: 1.5;}
+.warn {background: var(--red-bg); color: var(--red-ink); border: 2px solid var(--red-line); border-radius: 14px;
+       padding: 8px 12px; font-size: .88rem; line-height: 1.5; font-weight: 600;}
 #panel .rm-btn, .rm-btn {background: var(--del-bg) !important; color: var(--del-ink) !important; border: none !important;
                          border-radius: 14px !important;}
 #quick-row .qbtn {background: var(--qok-bg) !important; color: var(--qok-ink) !important; border: 1px solid var(--qok-line) !important;
                   box-shadow: 0 0 14px color-mix(in srgb, var(--qok-line) 60%, transparent); font-weight: 600;}
 .panel-title h3, .panel-title {margin: 4px 0 8px !important; font-size: 1.35rem; font-weight: 800;}
-#confirm-btn {bottom: 0 !important; margin-top: 16px; box-shadow: 0 -16px 14px 8px var(--panel-solid), 0 6px 18px var(--btn-glow) !important;}
+#confirm-btn {position: static !important; margin-top: 16px; margin-bottom: 8px;}
 #panel .row > .badge-ok, #panel .row > .badge-fav {align-self: center;}
 .dark .tidy-card, .dark #panel {border-color: var(--line) !important;}
+.tidy-card {width: 100% !important; flex: 0 0 auto !important; overflow: visible !important; break-inside: avoid;
+            }
+.tidy-card .form, .tidy-card .row, .tidy-card .block {border: none !important; box-shadow: none !important;
+            background: transparent !important; padding-left: 0 !important; padding-right: 0 !important;}
+.tidy-card .row {flex-wrap: wrap; gap: 10px !important; align-items: flex-end;}
+.tidy-card .form {gap: 10px !important;}
+#panel {overscroll-behavior: contain;}
+#panel .tabs {overflow: visible !important;}
+#panel .tab-wrapper, #panel > .tabs > div:has(> [role="tablist"]) {position: sticky !important; top: 0; z-index: 20;
+    background: var(--panel-solid); margin-top: -10px; padding-top: 10px; border-radius: 22px 22px 0 0;}
 """
 CSS += WARM_CSS
 
@@ -1195,7 +1248,7 @@ def region_row(S, r, locked):
     with gr.Row():
         nm = gr.Textbox(value=r["name"], label="區域名稱", scale=3, max_lines=1, interactive=not locked)
         av = gr.Dropdown(AVAIL_CH, value=AVAIL.get(r["availability"], "未知"), label="可用狀態", scale=2,
-                         interactive=not locked)
+                         interactive=not locked, filterable=False)
         if not locked:
             rm = gr.Button("🗑 刪除", size="sm", scale=0, min_width=84, elem_classes="rm-btn")
     with gr.Row():
@@ -1264,7 +1317,7 @@ def item_row(S, it, locked):
     with gr.Row():
         nm = gr.Textbox(value=it["name"], label="物品名稱", scale=3, max_lines=1, interactive=not locked)
         ob = gr.Dropdown(regs, value=it.get("observed_region_id"), label="照片中的位置", scale=3,
-                         interactive=not locked)
+                         interactive=not locked, filterable=False)
         if not locked:
             rm = gr.Button("🗑 刪除", size="sm", scale=0, min_width=84, elem_classes="rm-btn")
     with gr.Row():
@@ -1464,7 +1517,7 @@ with gr.Blocks(title="Help me tidy") as demo:
                             with gr.Row():
                                 nm = gr.Textbox(value=it["name"], label="名稱", scale=3, max_lines=1, interactive=True)
                                 lc = gr.Dropdown(choices=regs, value=loc["region_id"] if loc else None, scale=3, interactive=True,
-                                                 label="目前位置" if loc else "目前位置（尚未確認）")
+                                                 label="目前位置" if loc else "目前位置（尚未確認）", filterable=False)
                                 sv = gr.Button("儲存", scale=1, min_width=70)
                             sv.click(None, None, None, js=BLUR_JS)
                             sv.click(panel(lambda S, n, l, iid=it["item_id"]: h_save_item(S, iid, n, l)),
