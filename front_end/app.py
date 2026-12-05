@@ -386,6 +386,10 @@ button.secondary:hover {transform: translateY(-1px); box-shadow: 0 6px 14px var(
 #panel .tabs {overflow: visible !important;}
 #panel .tab-wrapper, #panel > .tabs > div:has(> [role="tablist"]) {position: sticky !important; top: 0; z-index: 20;
     background: var(--panel-solid); margin-top: -10px; padding-top: 10px; border-radius: 22px 22px 0 0;}
+/* 修正對話區雙層捲軸：外層 #chat 不捲動，只讓內層 .bubble-wrap 捲動 */
+#chat {overflow: hidden !important;}
+#chat .wrapper {height: 100% !important; max-height: 100% !important; overflow: hidden !important;}
+#chat .bubble-wrap {height: 100% !important; max-height: 100% !important; overflow-y: auto !important; overscroll-behavior: contain;}
 """
 CSS += WARM_CSS
 
