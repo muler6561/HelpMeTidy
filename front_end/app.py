@@ -1,5 +1,5 @@
 """Help Me Tidy 前端（Gradio 6）：對話式介面。
-執行：TIDY_API_BASE=http://127.0.0.1:8000/api/v1 python app.py
+執行：TIDY_API_BASE=http://127.0.0.1:8103/api/v1 python app.py
 """
 import hashlib
 import html
@@ -390,6 +390,48 @@ button.secondary:hover {transform: translateY(-1px); box-shadow: 0 6px 14px var(
 #chat {overflow: hidden !important;}
 #chat .wrapper {height: 100% !important; max-height: 100% !important; overflow: hidden !important;}
 #chat .bubble-wrap {height: 100% !important; max-height: 100% !important; overflow-y: auto !important; overscroll-behavior: contain;}
+/* 管理物品：左卡片（名稱＋目前位置並排）＋右雙圓形圖示按鈕（沿用原配色） */
+#panel .loc-item-row {display: flex !important; flex-wrap: nowrap !important; align-items: center !important;
+                     gap: 10px !important; margin-bottom: 12px !important;}
+#panel .loc-fields-card {flex: 1 1 auto !important; min-width: 0 !important; margin-bottom: 0 !important;
+                         padding: 10px 12px !important; border-radius: 18px !important;}
+#panel .loc-fields-row {display: flex !important; flex-wrap: nowrap !important; gap: 10px !important; align-items: flex-end !important;}
+#panel .loc-fields-row > * {flex: 1 1 0 !important; min-width: 0 !important;}
+#panel .loc-actions-col {display: flex !important; flex-direction: column !important; gap: 6px !important;
+                        flex: 0 0 36px !important; width: 36px !important; min-width: 36px !important; max-width: 36px !important;
+                        padding: 0 !important; background: transparent !important; border: none !important; box-shadow: none !important;}
+#panel .loc-circle-btn {width: 36px !important; min-width: 36px !important; max-width: 36px !important;
+                        height: 36px !important; min-height: 36px !important; padding: 0 !important;
+                        border-radius: 50% !important; display: inline-flex !important; align-items: center !important;
+                        justify-content: center !important; font-size: .95rem !important; line-height: 1 !important;}
+#panel .loc-save-btn {background: var(--btn-grad) !important; color: var(--btn-ink) !important; border: none !important;
+                      box-shadow: inset 0 1px 0 rgba(255,255,255,.55), 0 4px 12px var(--btn-glow) !important;}
+#panel .loc-save-btn:hover {transform: translateY(-1px); filter: brightness(1.05);}
+/* 圖一：辨識結果第一排（輸入框＋刪除鈕）水平對齊不換行 */
+#panel .scene-top-row {display: flex !important; flex-wrap: nowrap !important; align-items: flex-end !important; gap: 10px !important;}
+#panel .scene-top-row > * {min-width: 0 !important;}
+#panel .scene-top-row .block {padding-top: 0 !important; padding-bottom: 0 !important; margin-bottom: 0 !important;}
+#panel .scene-top-row > .rm-btn {flex: 0 0 auto !important; min-width: 78px !important; height: 42px !important;
+    min-height: 42px !important; padding: 0 12px !important; margin: 0 !important; align-self: flex-end !important;
+    display: inline-flex !important; align-items: center !important; justify-content: center !important;}
+/* 圖二：待辦清單標題與「一鍵全選」水平對齊（高權重覆寫 #panel .row） */
+#panel #todo-hdr {display: flex !important; flex-direction: row !important; flex-wrap: nowrap !important;
+    align-items: center !important; justify-content: space-between !important; gap: 8px !important; margin: 4px 0 6px !important;}
+#panel #todo-hdr > * {min-width: 0 !important; width: auto !important;}
+#panel #todo-hdr > :first-child {flex: 1 1 auto !important;}
+#panel #todo-hdr > :last-child {flex: 0 0 auto !important;}
+#panel #todo-title {padding: 0 !important; margin: 0 !important;}
+#panel #todo-title p {margin: 0 !important; color: var(--muted) !important; font-size: .9rem !important; font-weight: 500 !important; line-height: 1.4 !important;}
+#panel #todo-all-btn {flex: 0 0 auto !important; width: auto !important; min-width: 0 !important; white-space: nowrap !important;
+    padding: 4px 12px !important; font-size: .84rem !important; line-height: 1.3 !important;}
+/* 圖三：左側邊欄整體往上對齊「<」收合鈕，並將對話刪除「✕」置中於圓圈內 */
+.sidebar {padding-top: 10px !important;}
+.sidebar .sidebar-content {padding-top: 0 !important; margin-top: 0 !important;}
+.sidebar .sidebar-content > * {margin-top: 0 !important;}
+#brand {margin-top: -6px !important; padding: 0 36px 2px 2px !important;}
+.hist-row {align-items: center !important;}
+.hist-row > button:last-child {display: inline-flex !important; align-items: center !important;
+    justify-content: center !important; text-align: center !important; line-height: 1 !important;}
 """
 CSS += WARM_CSS
 
@@ -646,12 +688,20 @@ def meta_md(S):
     return ""
 
 
+def todo_btn_label(S, sel):
+    steps = (S.get("plan") or {}).get("steps") or []
+    all_ids = {s["step_id"] for s in steps}
+    if all_ids and all_ids.issubset(set(sel or [])):
+        return "☐ 一鍵全部取消"
+    return "☑ 一鍵全選"
+
+
 def render(S):
     steps = (S["plan"] or {}).get("steps", [])
     choices = [(f"{i}. {s['instruction']}", s["step_id"]) for i, s in enumerate(steps, 1)]
     done = [s["step_id"] for s in steps if s["status"] == "completed"]
     return (plan_info_md(S), gr.update(choices=choices, value=done), remind_md(S, done),
-            plan_table_md(S), meta_md(S), str(S["ver"]))
+            gr.update(value=todo_btn_label(S, done)), plan_table_md(S), meta_md(S), str(S["ver"]))
 
 
 def scene_md(S):
@@ -902,6 +952,17 @@ def room_text(l, w, h, fixed, fav, other):
     return ("\n【房間資料】\n" + "\n".join(lines)) if lines else ""
 
 
+def all_steps_done(S):
+    steps = (S.get("plan") or {}).get("steps") or []
+    return bool(steps) and all(s.get("status") == "completed" for s in steps)
+
+
+LOOKUP_QUERY_RE = re.compile(r"(在哪|放在哪|位置在哪|什麼位置|查.*位置)")
+POST_DONE_MANAGE_RE = re.compile(
+    r"(新增|增加|加上|加入|補上|移除|刪除|刪掉|拿掉|去掉|改放|移到|移動|換到|改變.*位置|修改.*位置|更新.*位置|調整.*位置|放到)"
+)
+
+
 def h_chat(S, mm, room):
     mm = mm if isinstance(mm, dict) else {"text": str(mm or ""), "files": []}
     text = (mm.get("text") or "").strip()
@@ -946,6 +1007,9 @@ def h_chat(S, mm, room):
         S["orig_conf"] = confirm_ids(S["scene"])
         return scene_md(S)
     text = normalize_reply(S, text)
+    if S["plan_started"] and all_steps_done(S) and not LOOKUP_QUERY_RE.search(text) and POST_DONE_MANAGE_RE.search(text):
+        S["goto"] = "loc"
+        return "所有整理步驟皆已完成！若要新增物品、刪除物品或改變物品位置，請直接到右側的「物品位置」工具欄進行操作。"
     if not S["plan_started"]:
         msg = "，".join(x for x in (S["requirement"], text, usage_text(S)) if x)
         S["usage_sent"] = dict(S["usage"])
@@ -1118,7 +1182,16 @@ def h_complete(S, sel):
 
 
 def h_todo_preview(S, sel):
-    return remind_md(S, sel)
+    return remind_md(S, sel), gr.update(value=todo_btn_label(S, sel))
+
+
+def h_select_all(S, sel):
+    steps = (S.get("plan") or {}).get("steps") or []
+    if not steps:
+        return gr.update(), remind_md(S, sel), gr.update(value="☑ 一鍵全選")
+    all_ids = [s["step_id"] for s in steps]
+    new_sel = [] if set(all_ids).issubset(set(sel or [])) else all_ids
+    return gr.update(value=new_sel), remind_md(S, new_sel), gr.update(value=todo_btn_label(S, new_sel))
 
 
 def h_search(S, q):
@@ -1144,6 +1217,48 @@ def h_search(S, q):
     except ApiError as e:
         return explain(S, e)
     return "\n\n".join(out)
+
+
+def h_add_item(S, new_name, new_region):
+    if m := need(S, True):
+        raise Notice(m)
+    s = (new_name or "").strip()
+    if not s:
+        raise Notice("⚠️ 物品名稱不能空白。")
+    if len(s) > 30:
+        raise Notice("⚠️ 物品名稱太長（上限 30 字）。")
+    if any(x["name"] == s for x in S["scene"]["items"]):
+        raise Notice(f"⚠️ 已經有叫「{s}」的物品，請換個名稱。")
+    r = call(S, "additem", "POST", f"/sessions/{S['sid']}/items",
+             {"expected_revision": S["revision"], "name": s, "region_id": new_region or None})
+    S["scene"]["items"].append(r["item"])
+    if r.get("location"):
+        S["locations"][r["item"]["item_id"]] = r["location"]
+    loc_msg = f"，並記錄位置在 {names(S)(new_region)}" if new_region else ""
+    return f"✅ 已新增物品「{esc(s)}」{loc_msg}。"
+
+
+def h_delete_item(S, iid):
+    if m := need(S, True):
+        raise Notice(m)
+    it = find(S, "item", iid)
+    if it is None:
+        raise Notice("找不到該物品。")
+    old_name = it["name"]
+    call(S, "delitem", "POST", f"/sessions/{S['sid']}/items/{iid}/delete",
+         {"expected_revision": S["revision"]})
+    drop_entity(S, "item", iid)
+    S["locations"].pop(iid, None)
+    if S.get("plan"):
+        S["plan"]["assignments"] = [a for a in S["plan"].get("assignments", []) if a["item_id"] != iid]
+        kept_steps = []
+        for st in S["plan"].get("steps", []):
+            ids = [x for x in st.get("item_ids", []) if x != iid]
+            if ids:
+                st["item_ids"] = ids
+                kept_steps.append(st)
+        S["plan"]["steps"] = kept_steps
+    return f"🗑 已刪除物品「{esc(old_name)}」。"
 
 
 def h_save_item(S, iid, new_name, new_region):
@@ -1249,7 +1364,7 @@ def warn_update(kind, x):
 def region_row(S, r, locked):
     """回傳名稱欄位；名稱的即時檢查由 scene_panel 統一註冊（需要同步更新物品的下拉選單）。"""
     rid = r["region_id"]
-    with gr.Row():
+    with gr.Row(elem_classes="scene-top-row"):
         nm = gr.Textbox(value=r["name"], label="區域名稱", scale=3, max_lines=1, interactive=not locked)
         av = gr.Dropdown(AVAIL_CH, value=AVAIL.get(r["availability"], "未知"), label="可用狀態", scale=2,
                          interactive=not locked, filterable=False)
@@ -1318,7 +1433,7 @@ def region_row(S, r, locked):
 def item_row(S, it, locked):
     iid = it["item_id"]
     regs = [(r["name"], r["region_id"]) for r in S["scene"]["regions"]]
-    with gr.Row():
+    with gr.Row(elem_classes="scene-top-row"):
         nm = gr.Textbox(value=it["name"], label="物品名稱", scale=3, max_lines=1, interactive=not locked)
         ob = gr.Dropdown(regs, value=it.get("observed_region_id"), label="照片中的位置", scale=3,
                          interactive=not locked, filterable=False)
@@ -1499,7 +1614,10 @@ with gr.Blocks(title="Help me tidy") as demo:
                             b2.click(panel(h_usage_update), [state], common, trigger_mode="once")
                 with gr.Tab("待辦清單", id="todo"):
                     plan_info = gr.Markdown("_尚無計畫。確認辨識結果後，AI 會產生整理步驟。_")
-                    todo = gr.CheckboxGroup(choices=[], label="整理步驟（整理好一項就勾一項，可以跳著勾）", elem_id="todo")
+                    with gr.Row(elem_id="todo-hdr"):
+                        gr.Markdown("整理步驟（整理好一項就勾一項，可以跳著勾）", elem_id="todo-title")
+                        b_all = gr.Button("☑ 一鍵全選", size="sm", scale=0, min_width=0, elem_id="todo-all-btn")
+                    todo = gr.CheckboxGroup(choices=[], show_label=False, elem_id="todo")
                     remind = gr.Markdown()
                     b_done = gr.Button("我已把勾選的物品移到指定位置，確認完成", variant="primary", elem_id="b-done")
                     with gr.Accordion("配置與理由", open=False):
@@ -1513,23 +1631,40 @@ with gr.Blocks(title="Help me tidy") as demo:
                     def mgmt_panel(S):
                         sc = S["scene"]
                         if not sc or not S["scene_confirmed"]:
-                            gr.Markdown("確認辨識結果後，可以在這裡修改物品名稱，並記錄物品現在放在哪裡。")
+                            gr.Markdown("確認辨識結果後，可以在這裡新增、刪除或修改物品名稱與位置。")
                             return
                         regs = [(r["name"], r["region_id"]) for r in sc["regions"]]
                         for it in sc["items"]:
                             loc = S["locations"].get(it["item_id"])
-                            with gr.Row():
-                                nm = gr.Textbox(value=it["name"], label="名稱", scale=3, max_lines=1, interactive=True)
-                                lc = gr.Dropdown(choices=regs, value=loc["region_id"] if loc else None, scale=3, interactive=True,
-                                                 label="目前位置" if loc else "目前位置（尚未確認）", filterable=False)
-                                sv = gr.Button("儲存", scale=1, min_width=70)
+                            with gr.Row(elem_classes="loc-item-row"):
+                                with gr.Column(elem_classes=["tidy-card", "loc-fields-card"], scale=1, min_width=0):
+                                    with gr.Row(elem_classes="loc-fields-row"):
+                                        nm = gr.Textbox(value=it["name"], label="名稱", scale=1, min_width=0, max_lines=1, interactive=True)
+                                        lc = gr.Dropdown(choices=regs, value=loc["region_id"] if loc else None, scale=1, min_width=0,
+                                                         interactive=True, label="目前位置" if loc else "目前位置（尚未確認）", filterable=False)
+                                with gr.Column(elem_classes="loc-actions-col", scale=0, min_width=36):
+                                    sv = gr.Button("💾", size="sm", min_width=36, elem_classes=["loc-circle-btn", "loc-save-btn"])
+                                    dl = gr.Button("🗑", size="sm", min_width=36, elem_classes=["loc-circle-btn", "rm-btn"])
                             sv.click(None, None, None, js=BLUR_JS)
                             sv.click(panel(lambda S, n, l, iid=it["item_id"]: h_save_item(S, iid, n, l)),
                                      [state, nm, lc], common, trigger_mode="once")
+                            dl.click(None, None, None, js=BLUR_JS)
+                            dl.click(panel(lambda S, iid=it["item_id"]: h_delete_item(S, iid)),
+                                     [state], common, trigger_mode="once")
+                        gr.Markdown("#### 新增物品")
+                        with gr.Row(elem_classes="loc-item-row"):
+                            with gr.Column(elem_classes=["tidy-card", "loc-fields-card"], scale=1, min_width=0):
+                                with gr.Row(elem_classes="loc-fields-row"):
+                                    new_nm = gr.Textbox(label="物品名稱", placeholder="輸入新物品名稱", scale=1, min_width=0, max_lines=1)
+                                    new_lc = gr.Dropdown(choices=regs, value=None, label="放置位置（選填）", scale=1, min_width=0, filterable=False)
+                            with gr.Column(elem_classes="loc-actions-col", scale=0, min_width=36):
+                                add_b = gr.Button("＋", size="sm", min_width=36, elem_classes=["loc-circle-btn", "loc-save-btn"])
+                        add_b.click(None, None, None, js=BLUR_JS)
+                        add_b.click(panel(h_add_item), [state, new_nm, new_lc], common, trigger_mode="once")
 
     b_help = gr.Button("?", elem_id="help-btn")
 
-    common = [state, chat, mm, tabs, plan_info, todo, remind, plan_table, meta, ver, history, qrow, *qb]
+    common = [state, chat, mm, tabs, plan_info, todo, remind, b_all, plan_table, meta, ver, history, qrow, *qb]
     room_in = [r_l, r_w, r_h, r_fixed, r_fav, r_other]
 
     # 房間大小：離開欄位（或按 Enter）即檢查
@@ -1560,7 +1695,8 @@ with gr.Blocks(title="Help me tidy") as demo:
 
     mm.submit(chat_send, [state, mm, *room_in], common, trigger_mode="once")
     b_done.click(panel(h_complete), [state, todo], common, trigger_mode="once")
-    todo.input(h_todo_preview, [state, todo], remind)
+    todo.input(h_todo_preview, [state, todo], [remind, b_all], show_progress="hidden")
+    b_all.click(h_select_all, [state, todo], [todo, remind, b_all], show_progress="hidden")
     q.submit(h_search, [state, q], q_out)
     b_new.click(new_chat, [state], common)
     demo.load(on_load, [history, state], [state, ver])
@@ -1571,4 +1707,4 @@ if __name__ == "__main__":
     print("API base:", BASE)
     demo.queue(default_concurrency_limit=4).launch(
         theme=gr.themes.Base(primary_hue="orange", neutral_hue="stone", font=["system-ui", "sans-serif"]),
-        css=CSS, head=HEAD, allowed_paths=[CACHE_DIR])
+        css=CSS, head=HEAD, allowed_paths=[CACHE_DIR], share=True)

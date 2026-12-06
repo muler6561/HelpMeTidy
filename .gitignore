@@ -8,3 +8,7 @@ __pycache__/
 data/*
 !data/.gitkeep
 env.txt
+
+.ipynb_checkpoints/
+*.pem
+front_end/.gradio/

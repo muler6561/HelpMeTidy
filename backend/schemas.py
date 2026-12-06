@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
 # 直接匯入組員 B 的核心模型（單一事實來源）
-from help_me_tidy.scene import Question, SceneAnalysis
+from help_me_tidy.scene import Item, Question, SceneAnalysis
 from help_me_tidy.tools import (
     Assignment,
     Plan,
@@ -226,6 +226,46 @@ class ConfirmLocationResponse(BaseModel):
     location: LocationRecord
 
 
+class RenameItemRequest(BaseModel):
+    request_id: str
+    expected_revision: int = Field(..., ge=0)
+    name: str
+
+
+class RenameItemResponse(BaseModel):
+    request_id: str
+    session_id: str
+    revision: int = Field(..., ge=0)
+    item: Item
+
+
+class AddItemRequest(BaseModel):
+    request_id: str
+    expected_revision: int = Field(..., ge=0)
+    name: str
+    region_id: Optional[str] = None
+
+
+class AddItemResponse(BaseModel):
+    request_id: str
+    session_id: str
+    revision: int = Field(..., ge=0)
+    item: Item
+    location: Optional[LocationRecord] = None
+
+
+class DeleteItemRequest(BaseModel):
+    request_id: str
+    expected_revision: int = Field(..., ge=0)
+
+
+class DeleteItemResponse(BaseModel):
+    request_id: str
+    session_id: str
+    revision: int = Field(..., ge=0)
+    deleted_item_id: str
+
+
 class ItemLocationResponse(BaseModel):
     """GET /sessions/{sid}/items/{item_id}/location 的成功回傳格式"""
 
@@ -238,6 +278,7 @@ class ItemLocationResponse(BaseModel):
 
 __all__ = [
     # 匯入自 help_me_tidy
+    "Item",
     "Question",
     "SceneAnalysis",
     "Assignment",
@@ -269,5 +310,11 @@ __all__ = [
     "CompleteStepResponse",
     "ConfirmLocationRequest",
     "ConfirmLocationResponse",
+    "RenameItemRequest",
+    "RenameItemResponse",
+    "AddItemRequest",
+    "AddItemResponse",
+    "DeleteItemRequest",
+    "DeleteItemResponse",
     "ItemLocationResponse",
 ]

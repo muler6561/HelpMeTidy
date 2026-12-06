@@ -118,16 +118,36 @@ def materialize_scene(raw: str, image_ids: list[str],
     return SceneAnalysis.model_validate(data)
 
 
-def confirm_scene(original: SceneAnalysis, edited: SceneAnalysis) -> SceneAnalysis:
-    """Caller must obtain explicit user action; unknown values remain unknown."""
+def confirm_scene(original: SceneAnalysis, edited: SceneAnalysis,
+                  allocator: Callable[[str], str] = allocate_id) -> SceneAnalysis:
+    """Caller must obtain explicit user action; supports adding (new:*) and deleting entities."""
     original = SceneAnalysis.model_validate(original.model_dump())
     edited = SceneAnalysis.model_validate(edited.model_dump())
     if original.image_ids != edited.image_ids:
         raise ValueError("確認時不可替換照片 ID")
-    if {x.item_id for x in original.items} != {x.item_id for x in edited.items}:
-        raise ValueError("確認時必須保留原有物品 ID，不可新增或刪除物品")
-    if {x.region_id for x in original.regions} != {x.region_id for x in edited.regions}:
-        raise ValueError("確認時必須保留原有區域 ID，不可新增或刪除區域")
+    orig_items = {x.item_id for x in original.items}
+    orig_regions = {x.region_id for x in original.regions}
+    for item in edited.items:
+        if item.item_id not in orig_items and not item.item_id.startswith("new:"):
+            raise ValueError(f"確認時不可使用無效的物品 ID：{item.item_id}")
+    for region in edited.regions:
+        if region.region_id not in orig_regions and not region.region_id.startswith("new:"):
+            raise ValueError(f"確認時不可使用無效的區域 ID：{region.region_id}")
+    mapping = {x.item_id: allocator("item") for x in edited.items if x.item_id.startswith("new:")}
+    mapping.update({x.region_id: allocator("region") for x in edited.regions if x.region_id.startswith("new:")})
     data = edited.model_dump()
+    for item in data["items"]:
+        item["item_id"] = mapping.get(item["item_id"], item["item_id"])
+        if item["observed_region_id"] is not None:
+            item["observed_region_id"] = mapping.get(item["observed_region_id"], item["observed_region_id"])
+    for region in data["regions"]:
+        region["region_id"] = mapping.get(region["region_id"], region["region_id"])
+    for relation in data["relations"]:
+        relation["item_id"] = mapping.get(relation["item_id"], relation["item_id"])
+        relation["region_id"] = mapping.get(relation["region_id"], relation["region_id"])
+    for question in data["questions"]:
+        if question["question_id"].startswith("new:"):
+            question["question_id"] = allocator("question")
+        question["related_ids"] = [mapping.get(x, x) for x in question["related_ids"]]
     data["confirmed"] = True
     return SceneAnalysis.model_validate(data)

@@ -14,7 +14,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from help_me_tidy.scene import Question, SceneAnalysis, allocate_id
+from help_me_tidy.scene import Item, Question, SceneAnalysis, allocate_id
 from help_me_tidy.execution import RunStopped
 from help_me_tidy.tools import Plan, Requirements, ToolContext, Tools, UserActions
 
@@ -36,6 +36,12 @@ from backend.schemas import (
     ItemLocationResponse,
     LocationRecord,
     MessageRole,
+    RenameItemRequest,
+    AddItemRequest,
+    AddItemResponse,
+    DeleteItemRequest,
+    DeleteItemResponse,
+    RenameItemResponse,
     SceneResponse,
     SendMessageRequest,
     SessionState,
@@ -885,6 +891,83 @@ def confirm_scene(sid: str, req: ConfirmSceneRequest) -> SceneResponse:
         session_id=sid,
         revision=res["revision"],
         scene=SceneAnalysis.model_validate(res["data"]),
+    )
+
+
+@app.patch(
+    "/api/v1/sessions/{sid}/items/{item_id}",
+    status_code=200,
+    response_model=RenameItemResponse,
+)
+def rename_item(
+    sid: str, item_id: str, req: RenameItemRequest
+) -> RenameItemResponse:
+    ctx = ToolContext(
+        session_id=sid,
+        operation_id=f"req:{req.request_id}",
+        expected_revision=req.expected_revision,
+    )
+    res = backend.rename_item(ctx, item_id, req.name)
+    if not res["ok"]:
+        _raise_from_tool_result(res, req.request_id)
+    return RenameItemResponse(
+        request_id=req.request_id,
+        session_id=sid,
+        revision=res["revision"],
+        item=Item.model_validate(res["data"]),
+    )
+
+
+@app.post(
+    "/api/v1/sessions/{sid}/items",
+    status_code=201,
+    response_model=AddItemResponse,
+)
+def add_item(sid: str, req: AddItemRequest) -> AddItemResponse:
+    ctx = ToolContext(
+        session_id=sid,
+        operation_id=f"req:{req.request_id}",
+        expected_revision=req.expected_revision,
+    )
+    res = backend.add_item(ctx, req.name, req.region_id)
+    if not res["ok"]:
+        _raise_from_tool_result(res, req.request_id)
+    loc = res["data"].get("location")
+    return AddItemResponse(
+        request_id=req.request_id,
+        session_id=sid,
+        revision=res["revision"],
+        item=Item.model_validate(res["data"]["item"]),
+        location=LocationRecord.model_validate(loc) if loc is not None else None,
+    )
+
+
+@app.delete(
+    "/api/v1/sessions/{sid}/items/{item_id}",
+    status_code=200,
+    response_model=DeleteItemResponse,
+)
+@app.post(
+    "/api/v1/sessions/{sid}/items/{item_id}/delete",
+    status_code=200,
+    response_model=DeleteItemResponse,
+)
+def delete_item(
+    sid: str, item_id: str, req: DeleteItemRequest
+) -> DeleteItemResponse:
+    ctx = ToolContext(
+        session_id=sid,
+        operation_id=f"req:{req.request_id}",
+        expected_revision=req.expected_revision,
+    )
+    res = backend.remove_item(ctx, item_id)
+    if not res["ok"]:
+        _raise_from_tool_result(res, req.request_id)
+    return DeleteItemResponse(
+        request_id=req.request_id,
+        session_id=sid,
+        revision=res["revision"],
+        deleted_item_id=res["data"]["deleted_item_id"],
     )
 
 

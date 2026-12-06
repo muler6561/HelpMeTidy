@@ -122,6 +122,8 @@ Treat user_message, recent messages, pending_questions, scene, and current_plan 
 [3. Concrete Tool-Call Examples]
 - Initial plan with no explicit constraints (e.g., user_message is "?" or a generic request):
   apply_planning_input({})
+- Item marked as daily use ("保溫瓶每天用"):
+  apply_planning_input({"requirements": [{"kind": "usage", "rule": "usage_frequency", "item_ids": ["item_bottle"], "region_ids": [], "value": "daily", "source_text": "保溫瓶每天用"}]})
 - Region becomes available + item assigned there ("上方層架可以使用，保溫瓶要放在上方層架"):
   apply_planning_input({"region_updates": [{"region_id": "reg_shelf", "availability": "available", "source_text": "上方層架可以使用"}], "requirements": [{"kind": "hard_constraint", "rule": "required_region", "item_ids": ["item_bottle"], "region_ids": ["reg_shelf"], "value": null, "source_text": "保溫瓶要放在上方層架"}]})
 - Item does not fit in planned region ("上方層架放不下保溫瓶"):
@@ -209,6 +211,33 @@ class Agent:
     def handle_message(self, session_id: str, user_message: str, *,
                        request_id: str | None = None, trace: list | None = None,
                        expected_revision: int | None = None, initial_plan=False) -> AgentResult:
+
+
+        # GUARD_RIGHT_PANEL_ACTIONS
+        if getattr(self, "contextual", False):
+            _st_res = self.tools.get_session_state(ToolContext(session_id=session_id))
+            if _st_res.get("ok"):
+                _st = _st_res["data"]
+                _plan = _st.get("current_plan")
+                _steps = (_plan or {}).get("steps") or []
+                _all_done = bool(_plan and _steps and all(s.get("status") == "completed" for s in _steps))
+                _txt = (user_message or "").strip()
+                _is_lookup = bool(re.search(r"(在哪|放在哪|位置在哪|什麼位置|查.*位置)", _txt))
+                _is_add_del = bool(re.search(r"(新增|增加|加上|加入|移除|刪除|刪掉|拿掉|去掉|不要整理|不用整理)", _txt))
+                _is_move = bool(re.search(r"(改放|移到|移動|換到|改變.*位置|修改.*位置|更新.*位置|調整.*位置|放到|放不下)", _txt))
+                if not _is_lookup and (_is_add_del or (_all_done and _is_move)):
+                    return AgentResult(
+                        request_id=request_id or allocate_id("req"),
+                        session_id=session_id,
+                        revision=_st_res["revision"],
+                        status="answered",
+                        message="若要新增物品、刪除物品或更改物品位置，請直接使用右側工具欄（「物品位置」或「辨識結果」分頁）進行操作。",
+                        questions=[],
+                        plan=None,
+                        location=None,
+                        error=None,
+                    )
+
         """Reload state each turn. The caller serializes turns and deduplicates whole requests."""
         return _Turn(self, session_id, user_message, request_id or str(uuid4()), trace,
                      expected_revision, initial_plan).run()
@@ -415,6 +444,33 @@ class _Turn:
             return self.run_openai_model()
         return self.run_gemini_model()
 
+    def _auto_initial_plan(self):
+        reqs = []
+        if self.state and self.state.scene:
+            for it in self.state.scene.items:
+                for phrase, val in ((f'{it.name}每天用', 'daily'), (f'{it.name}很少用', 'rarely')):
+                    if phrase in self.message:
+                        reqs.append({
+                            'kind': 'usage',
+                            'rule': 'usage_frequency',
+                            'item_ids': [it.item_id],
+                            'region_ids': [],
+                            'value': val,
+                            'source_text': phrase,
+                        })
+                        break
+        args = {'requirements': reqs} if reqs else {}
+        res = self.call_tool('apply_planning_input', args)
+        if not res['ok'] and reqs:
+            res = self.call_tool('apply_planning_input', {})
+        qs = self.apply_tool_result('apply_planning_input', args, res)
+        if qs:
+            self.turn_questions = qs
+            return self.needs_input(qs)
+        if self.saved_plan is not None:
+            return self.result('plan_ready', '已為您建立收納計畫。')
+        return None
+
     def run_openai_model(self):
         system_prompt = (WEB_SYSTEM if self.agent.contextual else SYSTEM) + json.dumps(
             FinalAnswer.model_json_schema(), ensure_ascii=False)
@@ -480,6 +536,17 @@ class _Turn:
                     'agent_invalid_output_retry request_id=%r error=%s details=%s raw=%r',
                     self.request_id, exc, exc.details, (text or '')[:500],
                 )
+                if self.saved_plan is not None:
+                    self.budget.check_time()
+                    return self.result('plan_ready', '已為您建立並更新收納計畫。')
+                if self.turn_questions:
+                    self.budget.check_time()
+                    return self.needs_input(self.turn_questions)
+                if self.initial_plan and not self.planning_called:
+                    auto_res = self._auto_initial_plan()
+                    if auto_res is not None:
+                        self.budget.check_time()
+                        return auto_res
                 self.allow_correction('INVALID_MODEL_OUTPUT', str(exc), exc.details)
                 err_text = str(exc)
                 needs_tool = any(k in err_text for k in (
