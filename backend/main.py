@@ -6,6 +6,7 @@ backend/main.py - Help Me Tidy FastAPI HTTP 整合層
 - Gemini Agent 模組用於照片分析、初次規劃與對話
 """
 
+import logging
 from typing import Any, Dict, List, Optional, Protocol
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
@@ -41,6 +42,12 @@ from backend.schemas import (
     UploadImagesResponse,
 )
 from backend.storage import SQLiteBackend
+
+logger = logging.getLogger("help_me_tidy.backend")
+if not logger.handlers:
+    logger.addHandler(logging.StreamHandler())
+logger.setLevel(logging.INFO)
+logger.propagate = False
 
 
 # ==============================================================================
@@ -821,6 +828,7 @@ def analyze_scene(sid: str, req: AnalyzeSceneRequest) -> Any:
                 request_id=req.request_id, retryable=exc.retryable, details=exc.details,
             ) from None
         except Exception:
+            logger.exception("analyze_scene_unexpected_error request_id=%r session_id=%r", req.request_id, sid)
             raise ApiError(
                 503,
                 "SERVICE_UNAVAILABLE",
@@ -945,6 +953,7 @@ def create_plan(sid: str, req: CreatePlanRequest) -> Any:
         try:
             result = agent.create_plan(tools, sid, req.request_id, rev, req.user_message)
         except Exception:
+            logger.exception("create_plan_unexpected_error request_id=%r session_id=%r", req.request_id, sid)
             latest_rev = tools.get_session_state(ToolContext(session_id=sid))["revision"]
             result = AgentResult(
                 request_id=req.request_id,
@@ -1025,6 +1034,7 @@ def send_message(sid: str, req: SendMessageRequest) -> Any:
                 tools, sid, req.request_id, rev, req.user_message
             )
         except Exception:
+            logger.exception("send_message_unexpected_error request_id=%r session_id=%r", req.request_id, sid)
             latest_rev = tools.get_session_state(ToolContext(session_id=sid))["revision"]
             result = AgentResult(
                 request_id=req.request_id,

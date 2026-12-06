@@ -28,15 +28,28 @@ class RegionInput(Contract):
 
 
 class PlanningInput(Contract):
-    requirements: list[RequirementInput] = Field(default_factory=list)
-    region_updates: list[RegionInput] = Field(default_factory=list)
-    resolved_question_ids: list[Text] = Field(default_factory=list)
-    fit_feedback: FitFeedback | None = None
+    requirements: list[RequirementInput] = Field(
+        default_factory=list,
+        description='ONLY new constraints/preferences explicitly stated in user_message; omit or [] if none',
+    )
+    region_updates: list[RegionInput] = Field(
+        default_factory=list,
+        description='ONLY regions whose availability (available/unavailable) is explicitly stated in user_message; never pass unknown or unchanged regions',
+    )
+    resolved_question_ids: list[Text] = Field(
+        default_factory=list,
+        description='ONLY question_ids explicitly answered in user_message; omit or [] if none',
+    )
+    fit_feedback: FitFeedback | None = Field(
+        default=None,
+        description='ONLY when user reports an item does not fit in its currently planned region',
+    )
 
 
 AVAILABILITY = re.compile(r'可用|可以用|能用|能不能用|開放|能否|是否.*用|有沒有.*(?:空間|空位)|有空(?:位|間)')
-NEGATIVE = re.compile(r'不可以|不可|不能|不行|不開放|未開放|無法|沒有空|沒空位|塞滿|已滿|不方便')
-POSITIVE = re.compile(r'可以|可用|能用|開放|有空位|有空間')
+OCCUPANCY_QUESTION = re.compile(r'(?:是否|有沒有).*(?:放置|放了|放著|裝了|裝著|其他).*(?:物品|東西)')
+NEGATIVE = re.compile(r'不可以|不可|不能|不行|不開放|未開放|無法|沒有空|沒空位|沒空間|塞滿|已滿|放滿|裝滿|滿了|不方便')
+POSITIVE = re.compile(r'可以|可用|能用|開放|有空位|有空間|是空的|空的|沒放(?:東西|物品|其他)|沒有放(?:東西|物品|其他)|沒(?:其他)?(?:東西|物品)|沒有(?:其他)?(?:東西|物品)')
 UNCERTAIN = re.compile(r'[？?]|(?:嗎|呢)[。！!\s]*$|不確定|不知道|未確認|不能確認|可能|也許|如果|假如')
 
 
@@ -50,14 +63,25 @@ def evidence(text, sources):
         raise ToolError('INVALID_EVIDENCE', '需要引用使用者的原文才能更改收納條件')
 
 
-def availability_matches(text, availability, *, answers_question=False):
+def availability_matches(text, availability, *, answers_question=False, inverted_question=False):
     if UNCERTAIN.search(text):
         return False
     short = re.sub(r'[\W_]+', '', text).lower()
-    if NEGATIVE.search(text) or (answers_question and short in {'否', '沒有', '不', '不用'}):
+    if NEGATIVE.search(text):
         return availability == 'unavailable'
-    if POSITIVE.search(text) or (answers_question and short in {'是', '有', '好', 'ok', '沒問題'}):
+    if POSITIVE.search(text):
         return availability == 'available'
+    if answers_question:
+        if inverted_question:
+            if short in {'否', '沒有', '沒'}:
+                return availability == 'available'
+            if short in {'是', '有'}:
+                return availability == 'unavailable'
+        else:
+            if short in {'否', '沒有', '不', '不用'}:
+                return availability == 'unavailable'
+            if short in {'是', '有', '好', 'ok', '沒問題'}:
+                return availability == 'available'
     return False
 
 
@@ -69,23 +93,28 @@ def enclosing_statements(text, message):
 def update_regions(state, updates, message):
     regions = {r.region_id: r for r in state.scene.regions}
     pending = {q.question_id: q for q in state.pending_questions}
+    scene_questions = {q.question_id: q for q in state.scene.questions}
     resolved, changed_ids = set(), set()
     for update in updates:
         evidence(update.source_text, [message])
         references(state, [], [update.region_id])
         region = regions[update.region_id]
-        question_ref = pending.get(update.question_id)
+        question_ref = pending.get(update.question_id) or scene_questions.get(update.question_id)
         if update.question_id is None and len(pending) == 1:
             question_ref = next(iter(pending.values()))
+        is_avail_q = bool(question_ref and AVAILABILITY.search(question_ref.text))
+        is_occupancy_only = bool(question_ref and OCCUPANCY_QUESTION.search(question_ref.text)) and not is_avail_q
         related = (question_ref is not None and question_ref.related_ids == [region.region_id]
-                   and AVAILABILITY.search(question_ref.text))
+                   and (is_avail_q or is_occupancy_only))
         if update.question_id and not related:
             raise ToolError('INVALID_REFERENCE', '可用狀態必須回答該區域的待答問題')
         explicit = region.name in update.source_text
-        short_answer = bool(related) and len(pending) == 1
+        from_pending = question_ref is not None and question_ref.question_id in pending
+        short_answer = bool(related) and from_pending and len(pending) == 1
         statements = enclosing_statements(update.source_text, message)
         if (not explicit and not short_answer) or not all(
-                availability_matches(text, update.availability, answers_question=short_answer)
+                availability_matches(text, update.availability, answers_question=short_answer,
+                                     inverted_question=is_occupancy_only)
                 for text in statements):
             raise ToolError('INVALID_EVIDENCE', '請確認使用者是否已說明該區域可用')
         if update.region_id in changed_ids:
@@ -96,7 +125,7 @@ def update_regions(state, updates, message):
         region.availability, region.needs_confirmation = update.availability, False
         # Remove questions specifically about availability, preserving other uncertainties.
         simple = re.compile(rf'(?:請確認|請問)?[「『]?{re.escape(region.name)}[」』]?(?:目前)?'
-                            r'(?:是否可用|能否使用|可用嗎|可以使用嗎|可以用嗎)[？?。]?')
+                            r'(?:是否可用|是否可供(?:收納)?使用|能否使用|可用嗎|可以使用嗎|可以用嗎)[？?。]?')
         state.scene.questions = [q for q in state.scene.questions
                                  if q.related_ids != [region.region_id] or not simple.fullmatch(q.text)]
     return resolved
@@ -114,8 +143,10 @@ def merge_requirements(state, inputs, sources, resolved_ids, user_message):
         payload = {'requirement_id': allocate_id('requirement'), **signature}
         try:
             planning.Requirement.model_validate(payload)
-        except ValidationError:
-            raise ToolError('INVALID_REQUEST', '需求類型或參數不符合收納規則') from None
+        except ValidationError as exc:
+            details = {'fields': [{'path': list(e['loc']), 'type': e['type'], 'msg': e['msg']}
+                                  for e in exc.errors(include_input=False)]}
+            raise ToolError('INVALID_REQUEST', '需求類型或參數不符合收納規則', details=details) from None
         entries.append(Requirement.model_validate(payload))
     facts = [r.source_text for r in entries] + [user_message]
     return Requirements(source_text='\n'.join(dict.fromkeys(facts)), entries=entries,
@@ -147,7 +178,7 @@ def apply_planning_input(record, inputs, message):
     resolved = update_regions(state, inputs.region_updates, message)
     explicit_refs = {rid for r in inputs.requirements for rid in [*r.item_ids, *r.region_ids]}
     for question_id in inputs.resolved_question_ids:
-        previous = next((q for q in [*state.pending_questions, *old_requirements.questions]
+        previous = next((q for q in [*state.pending_questions, *old_requirements.questions, *state.scene.questions]
                          if q.question_id == question_id), None)
         if question_id not in resolved and (not previous or not inputs.requirements or (
                 previous.related_ids and not set(previous.related_ids) & explicit_refs)):
