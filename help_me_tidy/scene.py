@@ -1,3 +1,4 @@
+import json
 """Validated scene contracts and explicit user confirmation (no storage side effects)."""
 
 from collections.abc import Callable
@@ -93,7 +94,49 @@ def allocate_id(kind: str) -> str:
 def materialize_scene(raw: str, image_ids: list[str],
                       allocator: Callable[[str], str] = allocate_id) -> SceneAnalysis:
     """Model IDs are temporary references only; never persist them as entity IDs."""
-    draft = SceneAnalysis.model_validate_json(raw)
+    try:
+        raw_data = json.loads(raw)
+    except json.JSONDecodeError:
+        draft = SceneAnalysis.model_validate_json(raw)
+    else:
+        if isinstance(raw_data, dict):
+            regions = raw_data.get("regions") if isinstance(raw_data.get("regions"), list) else []
+            items = raw_data.get("items") if isinstance(raw_data.get("items"), list) else []
+            questions = raw_data.get("questions") if isinstance(raw_data.get("questions"), list) else []
+            for r in regions:
+                if isinstance(r, dict) and r.get("availability") == "unknown":
+                    r["needs_confirmation"] = True
+            covered = {
+                ref
+                for q in questions
+                if isinstance(q, dict) and isinstance(q.get("related_ids"), list)
+                for ref in q["related_ids"]
+            }
+            existing_qids = {q.get("question_id") for q in questions if isinstance(q, dict)}
+            seq = 1
+            for kind, entities in (("region", regions), ("item", items)):
+                id_key = f"{kind}_id"
+                for ent in entities:
+                    if not isinstance(ent, dict) or not ent.get("needs_confirmation"):
+                        continue
+                    eid = ent.get(id_key)
+                    if isinstance(eid, str) and eid and eid not in covered:
+                        while f"auto_q_{seq}" in existing_qids:
+                            seq += 1
+                        qid = f"auto_q_{seq}"
+                        existing_qids.add(qid)
+                        name = ent.get("name") or eid
+                        text = (
+                            f"「{name}」目前可供收納使用嗎？"
+                            if kind == "region"
+                            else f"請確認「{name}」的辨識結果是否正確？"
+                        )
+                        questions.append({"question_id": qid, "text": text, "related_ids": [eid]})
+                        covered.add(eid)
+            raw_data["questions"] = questions
+            draft = SceneAnalysis.model_validate(raw_data)
+        else:
+            draft = SceneAnalysis.model_validate_json(raw)
     if draft.confirmed:
         raise ValueError("模型不可代替使用者確認場景")
     for region in draft.regions:

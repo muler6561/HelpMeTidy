@@ -148,12 +148,22 @@ document.addEventListener("contextmenu", function (e) {
     } else if (tries > 40) clearInterval(iv);
   }, 250);
 })();
+(function () {
+  var mo = new MutationObserver(function () {
+    document.querySelectorAll('.toast-body, .toast-text').forEach(function (el) {
+      if (el.textContent && el.textContent.indexOf('Could not parse server response') !== -1) {
+        el.textContent = '連線逾時或伺服器暫時無回應，請再試一次。';
+      }
+    });
+  });
+  mo.observe(document.documentElement, {childList: true, subtree: true});
+})();
 </script>
 """
 
 CSS = """
 :root {--bg:#fff7ef; --ink:#3b2f2a; --muted:#8c7a6e; --accent:#f4672e; --line:#f6e1d1;
-       --card:rgba(255,255,255,.78); --field:#fff0e3; --side:rgba(255,238,222,.72); --cur:#ffe0c8;
+       --card:rgba(255,255,255,.78); --field:#fff0e3; --side:rgba(255,255,255,.78); --cur:#ffe0c8;
        --shadow:rgba(214,120,60,.16);
        --grad:radial-gradient(circle at 30% 18%, rgba(255,190,80,.65) 0 2px, transparent 3px),
          radial-gradient(circle at 90% 75%, rgba(255,190,80,.55) 0 2px, transparent 3px),
@@ -250,7 +260,7 @@ footer {display: none !important;}
 #panel .row > .rm-btn {min-width: 84px !important; flex: 0 0 auto !important;}
 """
 DARK_VARS = """--bg:#231b32; --ink:#f3ecf6; --muted:#b5a8bb; --accent:#ff9b6b; --line:rgba(255,226,200,.14);
-  --card:#2c243b; --field:#352c46; --side:#1c1527; --cur:#3d3152; --shadow:rgba(0,0,0,.42);
+  --card:#2c243b; --field:#352c46; --side:#2c243b; --cur:#3d3152; --shadow:rgba(0,0,0,.42);
   --grad:radial-gradient(circle at 12% 78%, rgba(255,190,120,.55) 0 2px, transparent 3px),
          radial-gradient(circle at 34% 22%, rgba(255,210,150,.45) 0 2px, transparent 3px),
          radial-gradient(circle at 88% 12%, rgba(255,200,140,.40) 0 2px, transparent 3px),
@@ -432,6 +442,52 @@ button.secondary:hover {transform: translateY(-1px); box-shadow: 0 6px 14px var(
 .hist-row {align-items: center !important;}
 .hist-row > button:last-child {display: inline-flex !important; align-items: center !important;
     justify-content: center !important; text-align: center !important; line-height: 1 !important;}
+/* UI 微調：側邊欄底色同步右側工具欄、去除下拉選單黑色邊角、移除思考時橘框 */
+.sidebar, .dark .sidebar {background: var(--card) !important; border-right: 1px solid var(--line) !important;
+    box-shadow: 4px 0 24px var(--shadow) !important;}
+.sidebar .sidebar-content, .dark .sidebar .sidebar-content {background: transparent !important;}
+#panel .wrap:has(.wrap-inner), #panel .secondary-wrap, #panel .wrap-inner input {
+    background: transparent !important; border: none !important; box-shadow: none !important; border-radius: 14px !important;}
+#panel .wrap-inner {background: var(--field) !important; border: 1px solid var(--line) !important;
+    border-radius: 14px !important; box-shadow: none !important;}
+#chat-col #quick-row, #chat-col #quick-row.generating, #chat-col #quick-row.pending,
+#chat-col .generating:not(#mm-box):not(.qbtn), #chat-col .pending:not(#mm-box):not(.qbtn),
+#chat-col .wrap.default, #chat-col .wrap.translucent, #chat-col .wrap.minimal {
+    border: none !important; border-color: transparent !important; outline: none !important; box-shadow: none !important;}
+#chat-col #mm-box.generating, #chat-col #mm-box.pending {
+    border: 1px solid var(--line) !important; outline: none !important;}
+#chat-col #quick-row .wrap.default, #chat-col #quick-row .wrap.translucent, #chat-col #quick-row .wrap.minimal,
+#chat-col #quick-row .eta-bar, #chat-col #quick-row .progress-text, #chat-col #quick-row .meta-text,
+#chat-col .eta-bar {display: none !important;}
+/* 第一張圖：氣泡最多一行（不換行、可水平滑動）＋最右側固定關閉按鈕 */
+#quick-row {align-items: center !important; flex-wrap: nowrap !important; overflow-x: auto !important;
+    overflow-y: hidden !important; scrollbar-width: none !important; -ms-overflow-style: none !important;}
+#quick-row::-webkit-scrollbar {display: none !important;}
+#quick-row .qbtn {white-space: nowrap !important; flex: 0 0 auto !important;}
+#q-close-btn {position: sticky !important; right: 0 !important; z-index: 5 !important;}
+#q-close-btn {margin-left: auto !important; flex: 0 0 32px !important; width: 32px !important; min-width: 32px !important;
+    max-width: 32px !important; height: 32px !important; min-height: 32px !important; padding: 0 !important;
+    border-radius: 50% !important; background: var(--card) !important; color: var(--muted) !important;
+    border: 1px solid var(--line) !important; display: inline-flex !important; align-items: center !important;
+    justify-content: center !important; font-size: .85rem !important; line-height: 1 !important;}
+#q-close-btn:hover {background: var(--cur) !important; color: var(--ink) !important;}
+/* 第三張圖：固定頂部選單列完全遮蔽捲動文字並加上層次陰影 */
+#panel .tab-wrapper, #panel > .tabs > div:has(> [role="tablist"]) {
+    position: sticky !important; top: -10px !important; z-index: 50 !important;
+    background: var(--panel-solid) !important; margin: -10px -18px 10px -18px !important;
+    padding: 12px 18px 8px 18px !important; border-radius: 22px 22px 0 0 !important;
+    border-bottom: 1px solid var(--line) !important; box-shadow: 0 6px 14px -4px var(--shadow) !important;}
+#panel [role="tablist"] {background: transparent !important; border-bottom: none !important;}
+#panel .tabitem {position: relative; z-index: 1;}
+/* 發生錯誤時隱藏元件內全黑「錯誤」遮罩，只保留右上角單一小彈出視窗 */
+#chat-col .wrap:has(.error), #panel .wrap:has(.error),
+#chat-col [data-testid="status-tracker"]:has(.error), #panel [data-testid="status-tracker"]:has(.error),
+#chat-col .status-tracker:has(.error), #panel .status-tracker:has(.error) {
+    display: none !important; background: transparent !important;}
+.toast-wrap {z-index: 9999 !important; max-width: 360px !important;}
+.toast-wrap .toast-body {border-radius: 16px !important; box-shadow: 0 8px 24px rgba(0,0,0,.28) !important;
+    font-size: .9rem !important; padding: 10px 14px !important;}
+.toast-wrap .toast-body:not(:first-child) {display: none !important;}
 """
 CSS += WARM_CSS
 
@@ -1553,6 +1609,7 @@ with gr.Blocks(title="Help me tidy") as demo:
             with gr.Column(elem_id="input-col"):
                 with gr.Row(visible=False, elem_id="quick-row") as qrow:
                     qb = [gr.Button("", visible=False, size="sm", elem_classes="qbtn") for _ in range(QN)]
+                    q_close = gr.Button("✕", size="sm", scale=0, min_width=32, elem_id="q-close-btn")
                 mm = gr.MultimodalTextbox(show_label=False, file_types=["image"], file_count="multiple", lines=1,
                                           max_lines=6, placeholder="描述你的需求，例如：課本不要放抽屜，水壺每天用",
                                           elem_id="mm-box")
@@ -1656,7 +1713,7 @@ with gr.Blocks(title="Help me tidy") as demo:
                             with gr.Column(elem_classes=["tidy-card", "loc-fields-card"], scale=1, min_width=0):
                                 with gr.Row(elem_classes="loc-fields-row"):
                                     new_nm = gr.Textbox(label="物品名稱", placeholder="輸入新物品名稱", scale=1, min_width=0, max_lines=1)
-                                    new_lc = gr.Dropdown(choices=regs, value=None, label="放置位置（選填）", scale=1, min_width=0, filterable=False)
+                                    new_lc = gr.Dropdown(choices=regs, value=None, label="放置位置", scale=1, min_width=0, filterable=False)
                             with gr.Column(elem_classes="loc-actions-col", scale=0, min_width=36):
                                 add_b = gr.Button("＋", size="sm", min_width=36, elem_classes=["loc-circle-btn", "loc-save-btn"])
                         add_b.click(None, None, None, js=BLUR_JS)
@@ -1692,6 +1749,7 @@ with gr.Blocks(title="Help me tidy") as demo:
 
     for i, b in enumerate(qb):
         b.click(qclick(i), [state, mm, *room_in], common, trigger_mode="once")
+    q_close.click(lambda: gr.update(visible=False), None, qrow, show_progress="hidden")
 
     mm.submit(chat_send, [state, mm, *room_in], common, trigger_mode="once")
     b_done.click(panel(h_complete), [state, todo], common, trigger_mode="once")
@@ -1703,8 +1761,18 @@ with gr.Blocks(title="Help me tidy") as demo:
     b_help.click(None, None, None, js="() => window.tidyTour()")
     demo.load(None, None, None, js="() => { try { if (!localStorage.getItem('tidyTourDone')) setTimeout(window.tidyTour, 900); } catch (e) { setTimeout(window.tidyTour, 900); } }")
 
+def _ensure_favicon():
+    import base64
+    from io import BytesIO
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    path = os.path.join(CACHE_DIR, "favicon.png")
+    if not os.path.exists(path):
+        Image.open(BytesIO(base64.b64decode(BROOM_B64))).save(path, "PNG")
+    return path
+
+
 if __name__ == "__main__":
     print("API base:", BASE)
     demo.queue(default_concurrency_limit=4).launch(
         theme=gr.themes.Base(primary_hue="orange", neutral_hue="stone", font=["system-ui", "sans-serif"]),
-        css=CSS, head=HEAD, allowed_paths=[CACHE_DIR], share=True)
+        css=CSS, head=HEAD, allowed_paths=[CACHE_DIR], favicon_path=_ensure_favicon(), share=True)
