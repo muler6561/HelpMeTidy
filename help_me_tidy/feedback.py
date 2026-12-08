@@ -3,6 +3,7 @@
 import re
 
 from .planning import allowed_regions, fit_question
+from .layout import placement_steps, seed_placements
 from .scene import Contract, Question, Text, allocate_id
 from .tools import Assignment, Plan, PlanStep, Requirement, Requirements, ToolError, store_plan
 
@@ -10,7 +11,7 @@ from .tools import Assignment, Plan, PlanStep, Requirement, Requirements, ToolEr
 class FitFeedback(Contract):
     item_id: Text
     source_region_id: Text
-    available_region_id: Text | None
+    available_region_id: Text | None = None
     source_text: Text
 
 
@@ -151,7 +152,9 @@ def apply_feedback(record, feedback):
     if warning not in pending:
         pending.append(warning)
     reason = f'使用者回報「{item.name}」放不進「{source.name}」，改安排至「{target.name}」。'
-    assignment = Assignment(item_id=item.item_id, region_id=target.region_id, reason=reason, fit_status='unknown')
+    assignment = Assignment(item_id=item.item_id, region_id=target.region_id,
+                            reason=f'你回報「{source.name}」放不下，改用已確認可用的區域。',
+                            fit_status='unknown')
     assignments = [assignment if a.item_id == item.item_id else a for a in old.assignments]
     steps = []
     for step in old.steps:
@@ -165,6 +168,10 @@ def apply_feedback(record, feedback):
     candidate = Plan(plan_id=old.plan_id, plan_version=old.plan_version + 1, based_on_revision=state.revision,
                      change_reason=f'{reason}回饋原文「{feedback.source_text}」', assignments=assignments,
                      steps=steps, pending_confirmations=pending)
+    affected = {source.region_id, target.region_id}
+    if old.placements:
+        candidate.placements = seed_placements(assignments, requirements, old, regions=affected)
+        candidate.steps = placement_steps(scene, candidate, regions=affected)
     state.requirements = requirements
     record.requirements_history.append(requirements.model_copy(deep=True))
     try:

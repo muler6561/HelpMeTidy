@@ -7,6 +7,7 @@ from pydantic import Field, ValidationError
 
 from . import planning
 from .feedback import FitFeedback, apply_feedback, question
+from .layout import LayoutHint, placement_steps, seed_placements
 from .scene import Contract, SceneAnalysis, Text, allocate_id
 from .tools import Plan, Requirement, Requirements, ToolError, references, store_plan
 
@@ -40,6 +41,10 @@ class PlanningInput(Contract):
         default_factory=list,
         description='ONLY question_ids explicitly answered in user_message; omit or [] if none',
     )
+    layout_hints: list[LayoutHint] = Field(
+        default_factory=list, max_length=40,
+        description='Optional near/separate suggestions between existing item IDs, not hard constraints',
+    )
     fit_feedback: FitFeedback | None = Field(
         default=None,
         description='ONLY when user reports an item does not fit in its currently planned region',
@@ -51,6 +56,7 @@ OCCUPANCY_QUESTION = re.compile(r'(?:是否|有沒有).*(?:放置|放了|放著|
 NEGATIVE = re.compile(r'不可以|不可|不能|不行|不開放|未開放|無法|沒有空|沒空位|沒空間|塞滿|已滿|放滿|裝滿|滿了|不方便')
 POSITIVE = re.compile(r'可以|可用|能用|開放|有空位|有空間|是空的|空的|沒放(?:東西|物品|其他)|沒有放(?:東西|物品|其他)|沒(?:其他)?(?:東西|物品)|沒有(?:其他)?(?:東西|物品)')
 UNCERTAIN = re.compile(r'[？?]|(?:嗎|呢)[。！!\s]*$|不確定|不知道|未確認|不能確認|可能|也許|如果|假如')
+NEGATIVE_QUESTION = re.compile(r'不(?:可用|能使用|能用|開放|方便)|沒有(?:空間|空位)|已滿')
 
 
 def user_sources(state, user_message, allow_history=False):
@@ -69,7 +75,8 @@ def availability_matches(text, availability, *, answers_question=False, inverted
     short = re.sub(r'[\W_]+', '', text).lower()
     if NEGATIVE.search(text):
         return availability == 'unavailable'
-    if POSITIVE.search(text):
+    if POSITIVE.search(text) or (answers_question and short in {
+            '是', '是的', '對', '對的', '沒錯', '有', '好', '好的', 'ok', '沒問題'}):
         return availability == 'available'
     if answers_question:
         if inverted_question:
@@ -80,7 +87,7 @@ def availability_matches(text, availability, *, answers_question=False, inverted
         else:
             if short in {'否', '沒有', '不', '不用'}:
                 return availability == 'unavailable'
-            if short in {'是', '有', '好', 'ok', '沒問題'}:
+            if short in {'是', '是的', '對', '對的', '沒錯', '有', '好', '好的', 'ok', '沒問題'}:
                 return availability == 'available'
     return False
 
@@ -110,7 +117,8 @@ def update_regions(state, updates, message):
             raise ToolError('INVALID_REFERENCE', '可用狀態必須回答該區域的待答問題')
         explicit = region.name in update.source_text
         from_pending = question_ref is not None and question_ref.question_id in pending
-        short_answer = bool(related) and from_pending and len(pending) == 1
+        short_answer = (bool(related) and from_pending and len(pending) == 1
+                        and not NEGATIVE_QUESTION.search(question_ref.text))
         statements = enclosing_statements(update.source_text, message)
         if (not explicit and not short_answer) or not all(
                 availability_matches(text, update.availability, answers_question=short_answer,
@@ -223,6 +231,10 @@ def apply_planning_input(record, inputs, message):
             return {'questions': questions, 'scene': state.scene.model_dump(mode='json'),
                     'requirements': state.requirements.model_dump(mode='json')}, (
                         changed or old_scene != state.scene or pending != state.pending_questions)
-        data = store_plan(record, revised_plan(draft.plan, old_plan, message))
+        candidate = revised_plan(draft.plan, old_plan, message)
+        candidate.placements = seed_placements(candidate.assignments, state.requirements, old_plan,
+                                               hints=inputs.layout_hints)
+        candidate.steps = placement_steps(state.scene, candidate)
+        data = store_plan(record, candidate)
     return {**data, 'scene': state.scene.model_dump(mode='json'),
             'requirements': state.requirements.model_dump(mode='json')}, True

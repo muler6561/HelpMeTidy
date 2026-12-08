@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 from pydantic import AwareDatetime, BaseModel, Field, model_validator
 
 # 直接匯入組員 B 的核心模型（單一事實來源）
+from help_me_tidy.layout import Placement
 from help_me_tidy.scene import Item, Question, SceneAnalysis
 from help_me_tidy.tools import (
     Assignment,
@@ -196,6 +197,21 @@ class SendMessageRequest(BaseModel):
     request_id: str
     expected_revision: int = Field(..., ge=0)
     user_message: str
+
+
+class SaveLayoutRequest(BaseModel):
+    request_id: str
+    expected_revision: int = Field(..., ge=0)
+    plan_version: int = Field(..., ge=1)
+    region_id: str
+    placements: List[Placement]
+
+
+class SaveLayoutResponse(BaseModel):
+    request_id: str
+    session_id: str
+    revision: int = Field(..., ge=0)
+    plan: Plan
 
 
 class CompleteStepRequest(BaseModel):

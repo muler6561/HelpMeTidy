@@ -1,0 +1,13 @@
+.tidy-layout { margin: .35rem 0 .7rem; color: var(--ink); }
+.tidy-layout .layout-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: .55rem; }
+.tidy-layout .layout-toolbar label { display: inline-flex; align-items: center; gap: .4rem; }
+.tidy-layout select, .tidy-layout button { background: var(--field); color: var(--ink); border: 1px solid var(--line); border-radius: .5rem; padding: .35rem .55rem; }
+.tidy-layout .layout-save:not(:disabled) { background: var(--btn-grad); color: var(--btn-ink); font-weight: 700; }
+.tidy-layout button:disabled { opacity: .65; cursor: default; }
+.tidy-layout p { margin: .45rem 0; font-size: .875rem; color: var(--muted); }
+.tidy-layout .layout-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .35rem; }
+.tidy-layout .layout-cell { min-height: 4.6rem; border: 1px solid var(--line); background: var(--field); border-radius: .65rem; padding: .25rem; }
+.tidy-layout .layout-cell-label { display: block; width: 100%; padding: .18rem; border-color: transparent; font-size: .75rem; color: var(--muted); }
+.tidy-layout .layout-chip { margin: .2rem 0; max-width: 100%; overflow-wrap: anywhere; white-space: normal; background: var(--cur); font-size: .85rem; }
+.tidy-layout .layout-chip[draggable=true] { cursor: grab; }
+.tidy-layout .layout-chip[aria-pressed=true] { outline: 2px solid var(--accent); }

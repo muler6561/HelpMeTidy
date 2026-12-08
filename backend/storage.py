@@ -14,6 +14,8 @@ from threading import RLock
 from time import monotonic
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from help_me_tidy.layout import placement_steps
+from help_me_tidy.planning import fit_question
 from help_me_tidy.scene import (
     Item,
     Question,
@@ -28,6 +30,7 @@ from help_me_tidy.tools import (
     ToolContext,
     ToolError,
     failure,
+    store_plan,
     success,
 )
 
@@ -605,13 +608,29 @@ class SQLiteBackend:
 
             old_name = target.name
             target.name = cleaned
-            if record.state.current_plan is not None:
-                for step in record.state.current_plan.steps:
-                    if item_id in step.item_ids and old_name in step.instruction:
-                        step.instruction = step.instruction.replace(old_name, cleaned)
-                for assign in record.state.current_plan.assignments:
-                    if assign.item_id == item_id and old_name in assign.reason:
-                        assign.reason = assign.reason.replace(old_name, cleaned)
+            plan = record.state.current_plan
+            if plan and any(a.item_id == item_id for a in plan.assignments):
+                candidate = plan.model_copy(deep=True)
+                assigned = next(a for a in candidate.assignments if a.item_id == item_id)
+                assigned.reason = assigned.reason.replace(f'「{old_name}」', f'「{cleaned}」')
+                has_cell = any(p.item_id == item_id for p in candidate.placements)
+                if not has_cell:
+                    for step in candidate.steps:
+                        if item_id in step.item_ids and step.status == 'pending' and old_name in step.instruction:
+                            step.instruction = step.instruction.replace(old_name, cleaned)
+                            step.step_id = allocate_id('step')
+                if plan.placements:
+                    candidate.plan_version += 1
+                    candidate.based_on_revision = record.state.revision
+                    candidate.change_reason = '依物品更名更新擺放步驟。'
+                    candidate.pending_confirmations = [
+                        text.replace(f'「{old_name}」', f'「{cleaned}」')
+                        for text in candidate.pending_confirmations
+                    ]
+                    candidate.steps = placement_steps(record.state.scene, candidate)
+                    store_plan(record, candidate)
+                else:
+                    record.state.current_plan = candidate
 
             return target.model_dump(mode="json"), True
 
@@ -727,20 +746,44 @@ class SQLiteBackend:
                 if (loc["item_id"] if isinstance(loc, dict) else loc.item_id) != item_id
             ]
 
-            if record.state.current_plan is not None:
-                record.state.current_plan.assignments = [
-                    a for a in record.state.current_plan.assignments if a.item_id != item_id
-                ]
-                cleaned_steps = []
-                for st in record.state.current_plan.steps:
-                    kept = [x for x in st.item_ids if x != item_id]
-                    if not kept:
-                        continue
-                    st.item_ids = kept
-                    cleaned_steps.append(st)
-                record.state.current_plan.steps = cleaned_steps
-                if not record.state.current_plan.assignments:
+            plan = record.state.current_plan
+            assignment = next((a for a in plan.assignments if a.item_id == item_id), None) if plan else None
+            if assignment:
+                candidate = plan.model_copy(deep=True)
+                candidate.assignments = [a for a in candidate.assignments if a.item_id != item_id]
+                candidate.placements = [p for p in candidate.placements if p.item_id != item_id]
+                if not candidate.assignments:
                     record.state.current_plan = None
+                else:
+                    steps = []
+                    for step in candidate.steps:
+                        kept = [item for item in step.item_ids if item != item_id]
+                        if not kept:
+                            continue
+                        if kept != step.item_ids:
+                            names = '、'.join(i.name for i in record.state.scene.items if i.item_id in kept)
+                            step.item_ids = kept
+                            if step.status == 'pending':
+                                region = next(r for r in record.state.scene.regions if r.region_id == step.target_region_id)
+                                step.instruction = f'把「{names}」整理到「{region.name}」。'
+                                step.step_id = allocate_id('step')
+                        steps.append(step)
+                    candidate.steps = steps
+                    region = next(r for r in record.state.scene.regions if r.region_id == assignment.region_id)
+                    warning = fit_question(target.name, region.name)
+                    candidate.pending_confirmations = [t for t in candidate.pending_confirmations if t != warning]
+                    if plan.placements and all(step.step_id not in record.completions or
+                                               item_id not in step.item_ids or len(step.item_ids) == 1
+                                               for step in plan.steps):
+                        candidate.plan_version += 1
+                        candidate.based_on_revision = record.state.revision
+                        candidate.change_reason = '依物品清單更新擺放步驟。'
+                        candidate.steps = placement_steps(record.state.scene, candidate, regions={region.region_id})
+                        store_plan(record, candidate)
+                    else:
+                        # Legacy grouped completions retain their historical completion ID.
+                        candidate.steps = placement_steps(record.state.scene, candidate, regions={region.region_id})
+                        record.state.current_plan = candidate
 
             return {"deleted_item_id": item_id}, True
 
