@@ -8,6 +8,7 @@ from typing import Literal, Protocol
 
 from pydantic import Field, ValidationError, model_validator
 
+from .layout import Placement, completed_items, placement_steps, seed_placements
 from .scene import Contract, Question, SceneAnalysis, Text, allocate_id
 
 
@@ -86,6 +87,7 @@ class Plan(Contract):
     assignments: list[Assignment]
     steps: list[PlanStep]
     pending_confirmations: list[Text]
+    placements: list[Placement] = Field(default_factory=list)
 
 
 class ToolContext(Contract):
@@ -254,6 +256,19 @@ def validate(record: Record, candidate: Plan) -> dict:
         if a.fit_status == 'confirmed':
             reject('UNSUPPORTED_FIT', '目前沒有容量證據，不可宣稱確定放得下', [a.item_id])
         warnings.append(f'{a.item_id} 在 {a.region_id} 的容量及適用性仍需確認')
+    layout = {}
+    for placement in candidate.placements:
+        item, region = placement.item_id, placement.region_id
+        if assignments.get(item) != region or item in layout:
+            reject('INVALID_LAYOUT', '每件物品最多一格，且必須位於原配置區域', [item, region])
+        layout[item] = placement
+    if old:
+        previous_targets = {a.item_id: a.region_id for a in old.assignments}
+        previous_layout = {p.item_id: p for p in old.placements}
+        for item in completed_items(old):
+            if (item in assignments and assignments[item] == previous_targets.get(item)
+                    and layout.get(item) != previous_layout.get(item)):
+                reject('INVALID_LAYOUT', '已完成物品的格子不能更改', [item])
     if warnings and not candidate.pending_confirmations:
         reject('MISSING_CONFIRMATION', '未知容量必須列入待確認事項')
     if state.requirements.questions:
@@ -370,6 +385,49 @@ class Tools:
         return self.backend.execute(context, 'apply_planning_input',
                                     {'inputs': inputs.model_dump(mode='json'), 'message': message}, True,
                                     lambda record: apply_planning_input(record, inputs, message))
+
+    def save_layout(self, context, plan_version, region_id, placements):
+        def save(record):
+            state = record.state
+            plan = state.current_plan
+            if plan is None or plan.plan_version != plan_version:
+                raise ToolError('PLAN_VERSION_CONFLICT', '計畫已有更新，請重新載入配置')
+            targets = {a.item_id for a in plan.assignments if a.region_id == region_id}
+            if not targets:
+                raise ToolError('INVALID_REFERENCE', '此區域沒有現行配置的物品')
+            editable = targets - completed_items(plan)
+            submitted = {placement.item_id for placement in placements if placement.region_id == region_id}
+            if submitted != editable or len(submitted) != len(placements):
+                raise ToolError('INVALID_REQUEST', '請完整送出本區域尚未完成的物品，每件只能擺一格')
+            old = {p.item_id: (p.row, p.column) for p in plan.placements if p.item_id in editable}
+            requested = {p.item_id: (p.row, p.column) for p in placements}
+            if old == requested:
+                return {'plan': plan.model_dump(mode='json')}, False
+            previous = {p.item_id: p for p in plan.placements}
+            # The board uses the default cells for legacy items without a saved position.
+            defaults = seed_placements(plan.assignments, Requirements(entries=[], questions=[]),
+                                       plan, regions={region_id})
+            baseline = {p.item_id: (p.row, p.column) for p in defaults}
+            updated = [p for p in plan.placements if p.item_id not in editable]
+            for placement in placements:
+                item_id = placement.item_id
+                if old.get(item_id) == requested[item_id]:
+                    updated.append(previous[item_id])
+                else:
+                    basis = 'manual' if baseline.get(item_id) != requested[item_id] else None
+                    updated.append(placement.model_copy(update={'basis': basis}))
+            candidate = plan.model_copy(update={
+                'plan_version': plan.plan_version + 1,
+                'based_on_revision': state.revision,
+                'change_reason': '依使用者儲存的區域內配置更新擺放步驟。',
+                'placements': updated,
+            })
+            candidate.steps = placement_steps(state.scene, candidate, regions={region_id})
+            return store_plan(record, candidate), True
+
+        payload = {'plan_version': plan_version, 'region_id': region_id,
+                   'placements': [placement.model_dump(mode='json', exclude={'basis'}) for placement in placements]}
+        return self.backend.execute(context, 'save_layout', payload, True, save)
 
     def definitions(self):
         return [{'name': name, 'description': desc, 'parameters': args.model_json_schema()}

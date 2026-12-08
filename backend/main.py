@@ -14,6 +14,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from help_me_tidy.dialogue import reported_removed_item
 from help_me_tidy.scene import Item, Question, SceneAnalysis, allocate_id
 from help_me_tidy.execution import RunStopped
 from help_me_tidy.tools import Plan, Requirements, ToolContext, Tools, UserActions
@@ -42,6 +43,8 @@ from backend.schemas import (
     DeleteItemRequest,
     DeleteItemResponse,
     RenameItemResponse,
+    SaveLayoutRequest,
+    SaveLayoutResponse,
     SceneResponse,
     SendMessageRequest,
     SessionState,
@@ -894,6 +897,17 @@ def confirm_scene(sid: str, req: ConfirmSceneRequest) -> SceneResponse:
     )
 
 
+@app.patch('/api/v1/sessions/{sid}/plans/layout', response_model=SaveLayoutResponse)
+def save_layout(sid: str, req: SaveLayoutRequest) -> SaveLayoutResponse:
+    context = ToolContext(session_id=sid, operation_id=f'req:{req.request_id}',
+                          expected_revision=req.expected_revision)
+    result = tools.save_layout(context, req.plan_version, req.region_id, req.placements)
+    if not result['ok']:
+        _raise_from_tool_result(result, req.request_id)
+    return SaveLayoutResponse(request_id=req.request_id, session_id=sid,
+                              revision=result['revision'], plan=result['data']['plan'])
+
+
 @app.patch(
     "/api/v1/sessions/{sid}/items/{item_id}",
     status_code=200,
@@ -1136,7 +1150,7 @@ def send_message(sid: str, req: SendMessageRequest) -> Any:
                 ),
             )
 
-        final_result = _persist_agent_turn(sid, req.request_id, result)
+        final_result = _persist_agent_turn(sid, req.request_id, result, user_message=req.user_message)
         backend.finish_http_request(
             req.request_id, payload_hash, 200, final_result.model_dump(mode="json")
         )
@@ -1147,10 +1161,11 @@ def send_message(sid: str, req: SendMessageRequest) -> Any:
 
 
 def _persist_agent_turn(
-    session_id: str, request_id: str, result: AgentResult
+    session_id: str, request_id: str, result: AgentResult, *, user_message: str | None = None
 ) -> AgentResult:
     """在回應前端前，保存 Agent 可見回覆與最新 pending_questions，並同步最終 revision。"""
-    latest_rev = tools.get_session_state(ToolContext(session_id=session_id))["revision"]
+    latest = tools.get_session_state(ToolContext(session_id=session_id))
+    latest_rev = latest["revision"]
 
     reply_res = backend.append_message(
         ToolContext(
@@ -1165,14 +1180,25 @@ def _persist_agent_turn(
     if reply_res["ok"]:
         latest_rev = reply_res["revision"]
 
-    if result.status in (AgentStatus.NEEDS_INPUT, AgentStatus.PLAN_READY):
+    questions = result.questions if result.status in (AgentStatus.NEEDS_INPUT, AgentStatus.PLAN_READY) else None
+    if user_message and result.status == AgentStatus.ANSWERED:
+        state = latest["data"]
+        if state and state["scene"] and state["pending_questions"]:
+            scene = SceneAnalysis.model_validate(state["scene"])
+            removed = reported_removed_item(scene.items, user_message)
+            if removed:
+                pending = [Question.model_validate(q) for q in state["pending_questions"]]
+                outstanding = [q for q in pending if removed.item_id not in q.related_ids]
+                if len(outstanding) != len(pending):
+                    questions = outstanding
+    if questions is not None:
         q_res = backend.set_pending_questions(
             ToolContext(
                 session_id=session_id,
                 operation_id=f"{request_id}:pending_q",
                 expected_revision=latest_rev,
             ),
-            result.questions,
+            questions,
         )
         if q_res["ok"]:
             latest_rev = q_res["revision"]

@@ -243,6 +243,27 @@ def fit_question(item_name, region_name):
     return f"請確認「{item_name}」在「{region_name}」的可用容量與實際尺寸；目前不能確定放得下。"
 
 
+def _region_reason(item, target, available, item_requirements, preferred, avoided, previous_region):
+    region_id = target.region_id
+    if any(entry.kind == "hard_constraint" and entry.rule == "required_region"
+           and region_id in entry.region_ids for entry in item_requirements):
+        return f"依你的指定放在「{target.name}」。"
+    if region_id in preferred:
+        return f"符合你想放在「{target.name}」的偏好。"
+    if item.observed_region_id == region_id:
+        return f"原本就在「{target.name}」，留在原區域可減少搬動。"
+    if previous_region == region_id:
+        return "沿用上一版的收納區域。"
+    if len(available) == 1:
+        return "這是目前唯一符合條件且已確認可用的區域。"
+    if region_id not in avoided:
+        skipped = [region.name for region in available if region.region_id in avoided]
+        if skipped:
+            names = "、".join(f"「{name}」" for name in skipped)
+            return f"避開你希望少用的{names}。"
+    return "依目前可用區域安排。"
+
+
 def create_plan(scene: SceneAnalysis, requirements: Requirements, *, based_on_revision: int = 0,
                 allocator=allocate_id, previous_regions: dict[str, str] | None = None) -> PlanningResult:
     scene = SceneAnalysis.model_validate(scene.model_dump())
@@ -273,17 +294,15 @@ def create_plan(scene: SceneAnalysis, requirements: Requirements, *, based_on_re
             questions.append(_question(f"請確認「{item.name}」可放置區域的可用狀態。",
                                        [item.item_id] + sorted(allowed), allocator))
             continue
-        preferred = {rid for e in requirements.entries if e.kind == "preference"
-                     and e.rule == "required_region" and item.item_id in e.item_ids for rid in e.region_ids}
-        avoided = {rid for e in requirements.entries if e.kind == "preference"
-                   and e.rule == "forbidden_region" and item.item_id in e.item_ids for rid in e.region_ids}
-        target = min(available, key=lambda r: (r.region_id in avoided,
-                     r.region_id not in preferred, r.region_id != previous_regions.get(item.item_id),
-                     r.region_id != item.observed_region_id, r.region_id))
-        reason = "符合所有硬限制，依位置偏好優先，再優先沿用觀察區域以減少搬動。"
-        usage = [e.value for e in requirements.entries if e.rule == "usage_frequency" and item.item_id in e.item_ids]
-        if usage:
-            reason += f"使用頻率：{'、'.join(usage)}；整理時請確認取用方便。"
+        item_requirements = [entry for entry in requirements.entries if item.item_id in entry.item_ids]
+        preferred = {rid for entry in item_requirements if entry.kind == "preference"
+                     and entry.rule == "required_region" for rid in entry.region_ids}
+        avoided = {rid for entry in item_requirements if entry.kind == "preference"
+                   and entry.rule == "forbidden_region" for rid in entry.region_ids}
+        previous_region = previous_regions.get(item.item_id)
+        target = min(available, key=lambda r: (r.region_id in avoided, r.region_id not in preferred,
+                     r.region_id != previous_region, r.region_id != item.observed_region_id, r.region_id))
+        reason = _region_reason(item, target, available, item_requirements, preferred, avoided, previous_region)
         assignments.append(Assignment(item_id=item.item_id, region_id=target.region_id, reason=reason))
         steps.append(PlanStep(step_id=allocator("step"), item_ids=[item.item_id],
                              target_region_id=target.region_id,

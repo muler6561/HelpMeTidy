@@ -1,4 +1,4 @@
-"""Hybrid transport: Gemini for vision analysis, OpenAI-compatible Qwen for planning & chat."""
+"""Gemini transport with optional OpenAI-compatible planning and chat."""
 
 import logging
 import os
@@ -6,7 +6,6 @@ import os
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from openai import OpenAI
 
 from help_me_tidy.agent import Agent
 from help_me_tidy.analysis import analyze_images
@@ -44,21 +43,22 @@ def openai_settings():
         timeout_ms = int(os.getenv("LLM_TIMEOUT_MS", os.getenv("GEMINI_TIMEOUT_MS", "60000")))
     except ValueError:
         timeout_ms = 0
-    if not api_key or not model or not 1 <= timeout_ms <= 120_000:
+    if not base_url or not api_key or not model or not 1 <= timeout_ms <= 120_000:
         raise RunStopped("MODEL_CONFIGURATION", "課程 LLM 金鑰、模型或逾時設定不完整。")
     return base_url, api_key, model, timeout_ms
 
 
 def gemini_client(key, timeout_ms):
-    return genai.Client(api_key=key, http_options=types.HttpOptions(
+    return genai.Client(api_key=key, vertexai=False, http_options=types.HttpOptions(
         timeout=timeout_ms, retry_options=types.HttpRetryOptions(attempts=1)))
 
 
 def openai_client(base_url, api_key, timeout_ms):
-    kwargs = {"api_key": api_key, "timeout": timeout_ms / 1000.0, "max_retries": 0}
-    if base_url:
-        kwargs["base_url"] = base_url
-    return OpenAI(**kwargs)
+    try:
+        from openai import OpenAI
+    except ImportError:
+        raise RunStopped("MODEL_CONFIGURATION", "使用課程 LLM 前須安裝 openai 套件。") from None
+    return OpenAI(base_url=base_url, api_key=api_key, timeout=timeout_ms / 1000.0, max_retries=0)
 
 
 def close_client(client):
@@ -68,7 +68,7 @@ def close_client(client):
 
 
 class HybridAgent:
-    """Use Gemini for vision observation, Qwen for conversation, and SQLite tools for authoritative actions."""
+    """Use Gemini by default and support a configured course LLM for dialogue."""
 
     def analyze_scene(self, session_id, images, image_bytes_map, user_message, *, request_id=None):
         key, model, timeout_ms = gemini_settings()
@@ -90,18 +90,18 @@ class HybridAgent:
                              initial_plan=False)
 
     def run_turn(self, tools_client, session_id, request_id, expected_revision, user_message, *, initial_plan):
-        use_mock_gemini = not isinstance(genai.Client, type)
+        load_dotenv(override=True)
         try:
-            if use_mock_gemini:
-                api_key, model, timeout_ms = gemini_settings()
-                base_url = None
-            else:
+            if os.getenv("OPENAI_BASE_URL", "").strip():
                 base_url, api_key, model, timeout_ms = openai_settings()
+                client = openai_client(base_url, api_key, timeout_ms)
+            else:
+                api_key, model, timeout_ms = gemini_settings()
+                client = gemini_client(api_key, timeout_ms)
         except RunStopped as exc:
             return AgentResult(request_id=request_id, session_id=session_id, revision=expected_revision,
                                status="failed", message=str(exc),
                                error=Error(code=exc.code, message=str(exc), retryable=exc.retryable))
-        client = gemini_client(api_key, timeout_ms) if use_mock_gemini else openai_client(base_url, api_key, timeout_ms)
         try:
             result = Agent(tools_client, client, model=model, model_timeout_ms=timeout_ms,
                            contextual=True, request_logger=logger).handle_message(

@@ -61,6 +61,9 @@ class PlanningTests(unittest.TestCase):
         self.assertEqual(result.plan.assignments[0].region_id, "region_right")
         _, result = self.plan("計算機希望放在桌面右側")
         self.assertEqual(result.plan.assignments[0].region_id, "region_right")
+        self.assertIn("偏好", result.plan.assignments[0].reason)
+        _, result = self.plan("計算機必須放在桌面右側")
+        self.assertEqual(result.plan.assignments[0].reason, "依你的指定放在「桌面右側」。")
 
     def test_unsupported_or_ambiguous_text_is_not_ignored(self):
         for message in ("計算機每天用，請讓桌面更漂亮", "手機不要放進抽屜", "不要放進抽屜",

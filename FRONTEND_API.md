@@ -31,6 +31,7 @@
 | `POST /sessions/{sid}/analysis` | 分析指定圖片及原始需求，取得待確認辨識結果 | `{request_id, expected_revision, image_ids: string[], user_message: string}` | HTTP 200：`{request_id, session_id, revision, scene: SceneAnalysis}` |
 | `PUT /sessions/{sid}/scene/confirmation` | 確認或修正辨識；保留原有物品與區域 ID | `{request_id, expected_revision, scene: SceneAnalysis}` | HTTP 200：`{request_id, session_id, revision, scene: SceneAnalysis}` |
 | `POST /sessions/{sid}/plans` | 從已確認現況及需求建立第一版計畫 | `{request_id, expected_revision, user_message: string}` | HTTP 200：`AgentResult` |
+| `PATCH /sessions/{sid}/plans/layout` | 儲存單一區域內的擺放格子並更新待辦 | `{request_id, expected_revision, plan_version, region_id, placements: [{item_id, region_id, row, column}]}` | HTTP 200：`{request_id, session_id, revision, plan}` |
 | `POST /sessions/{sid}/messages` | 補充回答、修改需求、回報放不下或詢問位置 | `{request_id, expected_revision, user_message: string}` | HTTP 200：`AgentResult` |
 | `POST /sessions/{sid}/steps/{step_id}/completion` | 使用者明確確認步驟完成；同步確認該移動步驟的目的位置 | `{request_id, expected_revision, plan_version: integer}` | HTTP 200：`{request_id, session_id, revision, step: PlanStep, locations: LocationRecord[]}` |
 | `POST /sessions/{sid}/locations/confirmations` | 不透過計畫，直接確認物品目前位置 | `{request_id, expected_revision, item_id: string, region_id: string}` | HTTP 200：`{request_id, session_id, revision, location: LocationRecord}` |
@@ -42,6 +43,8 @@
 分析與確認接口只用於初始計畫前。確認時提交最新 scene 的完整副本，可修改名稱、觀察位置、可用狀態、尺寸及需確認標記；不可任意換 ID。新增辨識物品、增補照片與刪除物品暫不納入 v1；辨識不足以規劃時先詢問使用者。確認成功後由後端設定 `confirmed: true`。
 
 `plans` 只用於第一版計畫；後續修正及 `needs_input` 的回答一律走 `messages`。完成按鈕只能針對目前計畫的步驟；本版只支援物品移動步驟，每步都有確定的目標區域。畫面需明確提示「已移到指定位置」，再送出完成請求。
+
+`plan.placements` 記錄 3×3 示意配置；舊計畫可沒有格子。`row` 與 `column` 為 0–2，分別由後到前、由左到右。儲存時送出指定區域所有未完成物品的格子。完成物品沿用原格子。格子資料表示計畫中的相對位置，實際容量需使用者確認。 回應可包含由後端設定的 `basis`，用於說明常用物品靠前（`daily_access`）、較少使用物品靠後（`rare_storage`）或使用者調整（`manual`）。舊配置可以省略此欄位。
 
 ## 4. AgentResult 與畫面對應
 
