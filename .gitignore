@@ -7,3 +7,24 @@ __pycache__/
 *.py[cod]
 data/*
 !data/.gitkeep
+env.txt
+
+.ipynb_checkpoints/
+*.pem
+front_end/.gradio/
+
+# Ignore checkpoints, certs, and env
+.ipynb_checkpoints/
+**/.ipynb_checkpoints/
+*.pem
+front_end/.gradio/
+env.txt
+.env
+
+# Ignore checkpoints, certs, and env
+.ipynb_checkpoints/
+**/.ipynb_checkpoints/
+*.pem
+front_end/.gradio/
+env.txt
+.env

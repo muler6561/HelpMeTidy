@@ -15,6 +15,7 @@ from time import monotonic
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from help_me_tidy.scene import (
+    Item,
     Question,
     SceneAnalysis,
     allocate_id,
@@ -30,7 +31,7 @@ from help_me_tidy.tools import (
     success,
 )
 
-from backend.schemas import ImageRef, Message, MessageRole
+from backend.schemas import ImageRef, LocationRecord, LocationSource, Message, MessageRole
 
 # 圖片預設限制（FRONTEND_API.md 第 3 節）
 MIN_IMAGES_PER_UPLOAD = 1
@@ -555,22 +556,15 @@ class SQLiteBackend:
             if record.state.scene is None:
                 raise ToolError("INVALID_SCENE", "尚未進行照片分析，無法確認場景。")
 
-            existing_items = {i.item_id for i in record.state.scene.items}
-            existing_regions = {r.region_id for r in record.state.scene.regions}
-            incoming_items = {i.item_id for i in scene.items}
-            incoming_regions = {r.region_id for r in scene.regions}
-            if incoming_items != existing_items or incoming_regions != existing_regions:
-                raise ToolError(
-                    "INVALID_SCENE",
-                    "確認場景時必須保留原有物品與區域 ID，v1 不支援新增或刪除實體。",
-                )
+            try:
+                confirmed = core_confirm_scene(record.state.scene, scene)
+            except ValueError as exc:
+                raise ToolError("INVALID_SCENE", str(exc)) from None
 
-            ref_err = self._validate_scene_references(record.state, scene)
+            ref_err = self._validate_scene_references(record.state, confirmed)
             if ref_err:
                 raise ToolError("INVALID_REFERENCE", ref_err)
 
-            confirmed = scene.model_copy(deep=True)
-            confirmed.confirmed = True
             record.state.scene = confirmed
             return confirmed.model_dump(mode="json"), True
 
@@ -578,6 +572,182 @@ class SQLiteBackend:
             context,
             "confirm_scene",
             {"scene": scene.model_dump(mode="json")},
+            True,
+            action,
+        )
+
+    def rename_item(
+        self, context: ToolContext, item_id: str, new_name: str
+    ) -> dict:
+        """修改場景中指定物品的名稱，並同步更新現行計畫步驟描述。"""
+
+        def action(record: Record) -> Tuple[dict, bool]:
+            if record.state.scene is None:
+                raise ToolError("INVALID_SCENE", "尚未建立場景，無法修改物品名稱。")
+            cleaned = new_name.strip()
+            if not cleaned:
+                raise ToolError("INVALID_REQUEST", "物品名稱不可為空白。")
+
+            target = next(
+                (i for i in record.state.scene.items if i.item_id == item_id), None
+            )
+            if target is None:
+                raise ToolError("ITEM_NOT_FOUND", f"找不到物品 '{item_id}'。")
+
+            if any(
+                i.item_id != item_id and i.name == cleaned
+                for i in record.state.scene.items
+            ):
+                raise ToolError("INVALID_REQUEST", f"已存在名稱為「{cleaned}」的物品。")
+
+            if target.name == cleaned:
+                return target.model_dump(mode="json"), False
+
+            old_name = target.name
+            target.name = cleaned
+            if record.state.current_plan is not None:
+                for step in record.state.current_plan.steps:
+                    if item_id in step.item_ids and old_name in step.instruction:
+                        step.instruction = step.instruction.replace(old_name, cleaned)
+                for assign in record.state.current_plan.assignments:
+                    if assign.item_id == item_id and old_name in assign.reason:
+                        assign.reason = assign.reason.replace(old_name, cleaned)
+
+            return target.model_dump(mode="json"), True
+
+        return self.execute(
+            context,
+            "rename_item",
+            {"item_id": item_id, "name": new_name},
+            True,
+            action,
+        )
+
+    def add_item(
+        self, context: ToolContext, name: str, region_id: Optional[str] = None
+    ) -> dict:
+        """在場景確認後新增物品（可同時指定已確認放置區域）。"""
+
+        def action(record: Record) -> Tuple[dict, bool]:
+            if record.state.scene is None or not record.state.scene.confirmed:
+                raise ToolError("SCENE_NOT_CONFIRMED", "請先確認場景後再新增物品。")
+            cleaned = name.strip()
+            if not cleaned:
+                raise ToolError("INVALID_REQUEST", "物品名稱不可為空白。")
+            if any(i.name == cleaned for i in record.state.scene.items):
+                raise ToolError("INVALID_REQUEST", f"已存在名稱為「{cleaned}」的物品。")
+            if region_id is not None and not any(
+                r.region_id == region_id for r in record.state.scene.regions
+            ):
+                raise ToolError("INVALID_REFERENCE", f"找不到區域 '{region_id}'。")
+
+            new_item = Item(
+                item_id=allocate_id("item"),
+                name=cleaned,
+                observed_region_id=region_id,
+                observation="使用者手動新增",
+                needs_confirmation=False,
+            )
+            record.state.scene.items.append(new_item)
+
+            loc_dump = None
+            if region_id is not None:
+                loc_rec = LocationRecord(
+                    item_id=new_item.item_id,
+                    region_id=region_id,
+                    confirmed_at=datetime.now(timezone.utc),
+                    source=LocationSource.USER_CONFIRMATION,
+                    step_id=None,
+                ).model_dump(mode="json")
+                record.state.locations.append(loc_rec)
+                loc_dump = loc_rec
+
+            return {
+                "item": new_item.model_dump(mode="json"),
+                "location": loc_dump,
+            }, True
+
+        return self.execute(
+            context,
+            "add_item",
+            {"name": name, "region_id": region_id},
+            True,
+            action,
+        )
+
+    def remove_item(self, context: ToolContext, item_id: str) -> dict:
+        """從場景、位置紀錄、需求與現行計畫中刪除指定物品。"""
+
+        def action(record: Record) -> Tuple[dict, bool]:
+            if record.state.scene is None:
+                raise ToolError("INVALID_SCENE", "尚未建立場景，無法刪除物品。")
+            target = next(
+                (i for i in record.state.scene.items if i.item_id == item_id), None
+            )
+            if target is None:
+                raise ToolError("ITEM_NOT_FOUND", f"找不到物品 '{item_id}'。")
+
+            record.state.scene.items = [
+                i for i in record.state.scene.items if i.item_id != item_id
+            ]
+            record.state.scene.relations = [
+                r for r in record.state.scene.relations if r.item_id != item_id
+            ]
+
+            def _clean_qs(qs):
+                out = []
+                for q in qs:
+                    if q.related_ids:
+                        kept = [x for x in q.related_ids if x != item_id]
+                        if not kept:
+                            continue
+                        q = q.model_copy(update={"related_ids": kept})
+                    out.append(q)
+                return out
+
+            record.state.scene.questions = _clean_qs(record.state.scene.questions)
+            record.state.pending_questions = _clean_qs(record.state.pending_questions)
+            record.state.requirements.questions = _clean_qs(
+                record.state.requirements.questions
+            )
+
+            cleaned_entries = []
+            for ent in record.state.requirements.entries:
+                if ent.item_ids:
+                    kept = [x for x in ent.item_ids if x != item_id]
+                    if not kept:
+                        continue
+                    ent = ent.model_copy(update={"item_ids": kept})
+                cleaned_entries.append(ent)
+            record.state.requirements.entries = cleaned_entries
+
+            record.state.locations = [
+                loc
+                for loc in record.state.locations
+                if (loc["item_id"] if isinstance(loc, dict) else loc.item_id) != item_id
+            ]
+
+            if record.state.current_plan is not None:
+                record.state.current_plan.assignments = [
+                    a for a in record.state.current_plan.assignments if a.item_id != item_id
+                ]
+                cleaned_steps = []
+                for st in record.state.current_plan.steps:
+                    kept = [x for x in st.item_ids if x != item_id]
+                    if not kept:
+                        continue
+                    st.item_ids = kept
+                    cleaned_steps.append(st)
+                record.state.current_plan.steps = cleaned_steps
+                if not record.state.current_plan.assignments:
+                    record.state.current_plan = None
+
+            return {"deleted_item_id": item_id}, True
+
+        return self.execute(
+            context,
+            "remove_item",
+            {"item_id": item_id},
             True,
             action,
         )

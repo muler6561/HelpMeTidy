@@ -6,6 +6,7 @@ backend/main.py - Help Me Tidy FastAPI HTTP 整合層
 - Gemini Agent 模組用於照片分析、初次規劃與對話
 """
 
+import logging
 from typing import Any, Dict, List, Optional, Protocol
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
@@ -13,7 +14,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from help_me_tidy.scene import Question, SceneAnalysis, allocate_id
+from help_me_tidy.scene import Item, Question, SceneAnalysis, allocate_id
 from help_me_tidy.execution import RunStopped
 from help_me_tidy.tools import Plan, Requirements, ToolContext, Tools, UserActions
 
@@ -35,12 +36,24 @@ from backend.schemas import (
     ItemLocationResponse,
     LocationRecord,
     MessageRole,
+    RenameItemRequest,
+    AddItemRequest,
+    AddItemResponse,
+    DeleteItemRequest,
+    DeleteItemResponse,
+    RenameItemResponse,
     SceneResponse,
     SendMessageRequest,
     SessionState,
     UploadImagesResponse,
 )
 from backend.storage import SQLiteBackend
+
+logger = logging.getLogger("help_me_tidy.backend")
+if not logger.handlers:
+    logger.addHandler(logging.StreamHandler())
+logger.setLevel(logging.INFO)
+logger.propagate = False
 
 
 # ==============================================================================
@@ -821,6 +834,7 @@ def analyze_scene(sid: str, req: AnalyzeSceneRequest) -> Any:
                 request_id=req.request_id, retryable=exc.retryable, details=exc.details,
             ) from None
         except Exception:
+            logger.exception("analyze_scene_unexpected_error request_id=%r session_id=%r", req.request_id, sid)
             raise ApiError(
                 503,
                 "SERVICE_UNAVAILABLE",
@@ -877,6 +891,83 @@ def confirm_scene(sid: str, req: ConfirmSceneRequest) -> SceneResponse:
         session_id=sid,
         revision=res["revision"],
         scene=SceneAnalysis.model_validate(res["data"]),
+    )
+
+
+@app.patch(
+    "/api/v1/sessions/{sid}/items/{item_id}",
+    status_code=200,
+    response_model=RenameItemResponse,
+)
+def rename_item(
+    sid: str, item_id: str, req: RenameItemRequest
+) -> RenameItemResponse:
+    ctx = ToolContext(
+        session_id=sid,
+        operation_id=f"req:{req.request_id}",
+        expected_revision=req.expected_revision,
+    )
+    res = backend.rename_item(ctx, item_id, req.name)
+    if not res["ok"]:
+        _raise_from_tool_result(res, req.request_id)
+    return RenameItemResponse(
+        request_id=req.request_id,
+        session_id=sid,
+        revision=res["revision"],
+        item=Item.model_validate(res["data"]),
+    )
+
+
+@app.post(
+    "/api/v1/sessions/{sid}/items",
+    status_code=201,
+    response_model=AddItemResponse,
+)
+def add_item(sid: str, req: AddItemRequest) -> AddItemResponse:
+    ctx = ToolContext(
+        session_id=sid,
+        operation_id=f"req:{req.request_id}",
+        expected_revision=req.expected_revision,
+    )
+    res = backend.add_item(ctx, req.name, req.region_id)
+    if not res["ok"]:
+        _raise_from_tool_result(res, req.request_id)
+    loc = res["data"].get("location")
+    return AddItemResponse(
+        request_id=req.request_id,
+        session_id=sid,
+        revision=res["revision"],
+        item=Item.model_validate(res["data"]["item"]),
+        location=LocationRecord.model_validate(loc) if loc is not None else None,
+    )
+
+
+@app.delete(
+    "/api/v1/sessions/{sid}/items/{item_id}",
+    status_code=200,
+    response_model=DeleteItemResponse,
+)
+@app.post(
+    "/api/v1/sessions/{sid}/items/{item_id}/delete",
+    status_code=200,
+    response_model=DeleteItemResponse,
+)
+def delete_item(
+    sid: str, item_id: str, req: DeleteItemRequest
+) -> DeleteItemResponse:
+    ctx = ToolContext(
+        session_id=sid,
+        operation_id=f"req:{req.request_id}",
+        expected_revision=req.expected_revision,
+    )
+    res = backend.remove_item(ctx, item_id)
+    if not res["ok"]:
+        _raise_from_tool_result(res, req.request_id)
+    return DeleteItemResponse(
+        request_id=req.request_id,
+        session_id=sid,
+        revision=res["revision"],
+        deleted_item_id=res["data"]["deleted_item_id"],
     )
 
 
@@ -945,6 +1036,7 @@ def create_plan(sid: str, req: CreatePlanRequest) -> Any:
         try:
             result = agent.create_plan(tools, sid, req.request_id, rev, req.user_message)
         except Exception:
+            logger.exception("create_plan_unexpected_error request_id=%r session_id=%r", req.request_id, sid)
             latest_rev = tools.get_session_state(ToolContext(session_id=sid))["revision"]
             result = AgentResult(
                 request_id=req.request_id,
@@ -1025,6 +1117,7 @@ def send_message(sid: str, req: SendMessageRequest) -> Any:
                 tools, sid, req.request_id, rev, req.user_message
             )
         except Exception:
+            logger.exception("send_message_unexpected_error request_id=%r session_id=%r", req.request_id, sid)
             latest_rev = tools.get_session_state(ToolContext(session_id=sid))["revision"]
             result = AgentResult(
                 request_id=req.request_id,
