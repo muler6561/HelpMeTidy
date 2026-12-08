@@ -1069,10 +1069,14 @@ def h_chat(S, mm, room):
     if not S["plan_started"]:
         msg = "，".join(x for x in (S["requirement"], text, usage_text(S)) if x)
         S["usage_sent"] = dict(S["usage"])
-        return apply_agent(S, call(S, "plan", "POST", f"/sessions/{S['sid']}/plans",
-                                   {"expected_revision": S["revision"], "user_message": msg}))
-    return apply_agent(S, call(S, "message", "POST", f"/sessions/{S['sid']}/messages",
-                               {"expected_revision": S["revision"], "user_message": text}))
+        result = call(S, "plan", "POST", f"/sessions/{S['sid']}/plans",
+                      {"expected_revision": S["revision"], "user_message": msg})
+    else:
+        result = call(S, "message", "POST", f"/sessions/{S['sid']}/messages",
+                      {"expected_revision": S["revision"], "user_message": text})
+    if result["status"] == "failed" and (result.get("error") or {}).get("retryable"):
+        S["keep_text"] = text
+    return apply_agent(S, result)
 
 
 def confirm_ids(sc):
@@ -1137,6 +1141,8 @@ def panel(fn):
             say(S, "assistant", str(n))
         except ApiError as e:
             say(S, "assistant", explain(S, e))
+        except Exception as e:  # 未預期錯誤：顯示在對話中，不讓輸出元件卡在「錯誤」狀態
+            say(S, "assistant", f"⚠️ 發生未預期的問題（{type(e).__name__}），請再試一次。")
         return finish(S, before, gr.update())
     return wrapper
 
@@ -1246,7 +1252,8 @@ def h_select_all(S, sel):
     if not steps:
         return gr.update(), remind_md(S, sel), gr.update(value="☑ 一鍵全選")
     all_ids = [s["step_id"] for s in steps]
-    new_sel = [] if set(all_ids).issubset(set(sel or [])) else all_ids
+    completed = [s["step_id"] for s in steps if s["status"] == "completed"]
+    new_sel = completed if set(all_ids).issubset(set(sel or [])) else all_ids
     return gr.update(value=new_sel), remind_md(S, new_sel), gr.update(value=todo_btn_label(S, new_sel))
 
 
@@ -1326,6 +1333,9 @@ def h_save_item(S, iid, new_name, new_region):
         raise Notice(f"⚠️ {warn}")
     msgs = []
     if new_region and (not cur or cur["region_id"] != new_region):
+        reg = find(S, "region", new_region)
+        if reg and reg["availability"] == "unavailable":
+            raise Notice(f"⚠️ 「{esc(reg['name'])}」已標示為不可用，請改選其他區域。")
         r = call(S, "locconfirm", "POST", f"/sessions/{S['sid']}/locations/confirmations",
                  {"expected_revision": S["revision"], "item_id": iid, "region_id": new_region})
         S["locations"][iid] = r["location"]
@@ -1417,6 +1427,24 @@ def warn_update(kind, x):
     return gr.update(value=t, visible=bool(t))
 
 
+_WARN_T = {}
+
+
+def warn_once(msg):
+    """同一則警告 2 秒內只跳一次（Dropdown 的 input 事件偶爾會連發兩次）。"""
+    now = time.time()
+    if now - _WARN_T.get(msg, 0) > 2:
+        gr.Warning(msg)
+    _WARN_T[msg] = now
+
+
+def blocking_items(S, rid, v):
+    """要把區域 rid 設成不可用時，回傳仍選用該區域的物品名稱。"""
+    if AVAIL_REV.get(v) != "unavailable":
+        return []
+    return [i["name"] for i in S["scene"]["items"] if i.get("observed_region_id") == rid]
+
+
 def region_row(S, r, locked):
     """回傳名稱欄位；名稱的即時檢查由 scene_panel 統一註冊（需要同步更新物品的下拉選單）。"""
     rid = r["region_id"]
@@ -1437,12 +1465,15 @@ def region_row(S, r, locked):
     def on_avail(S, v, rid=rid):
         reg = find(S, "region", rid)
         if reg is None:
-            return gr.update(), gr.update()
+            return gr.update(), gr.update(), gr.update()
+        if used := blocking_items(S, rid, v):
+            warn_once(f"「{reg['name']}」已被「{'、'.join(used)}」選用，不能設為不可用。請先把這些物品改到其他區域。")
+            return gr.update(), warn_update("region", reg), gr.update(value=AVAIL[reg["availability"]])
         reg["availability"] = AVAIL_REV[v]
         if reg["availability"] == "unknown":  # scene.py：未知狀態必須標示需確認
             reg["needs_confirmation"] = True
-            return gr.update(value=False), warn_update("region", reg)
-        return gr.update(), warn_update("region", reg)
+            return gr.update(value=False), warn_update("region", reg), gr.update()
+        return gr.update(), warn_update("region", reg), gr.update()
 
     def on_dim(S, text, rid, key, lab):
         reg = find(S, "region", rid)
@@ -1475,7 +1506,7 @@ def region_row(S, r, locked):
         return S, str(S["ver"])
 
     if not locked:
-        av.input(on_avail, [state, av], [ok, wn], show_progress="hidden")
+        av.input(on_avail, [state, av], [ok, wn, av], show_progress="hidden")
         ok.input(on_ok, [state, ok], [ok, wn], show_progress="hidden")
         rm.click(None, None, None, js=BLUR_JS)
         rm.click(on_del, [state], [state, ver], show_progress="hidden")
@@ -1483,12 +1514,20 @@ def region_row(S, r, locked):
         fn = lambda S, t, rid=rid, key=key, lab=lab: on_dim(S, t, rid, key, lab)
         box.blur(fn, [state, box], box, show_progress="hidden")
         box.submit(fn, [state, box], box, show_progress="hidden")
+    nm.av = av  # 讓 scene_panel 能在可用狀態改變時同步物品下拉
     return nm
+
+
+def obs_choices(S, it):
+    """物品位置下拉：隱藏不可用區域（該物品目前選的區域仍保留，避免值消失）。"""
+    cur = it.get("observed_region_id")
+    return [(r["name"], r["region_id"]) for r in S["scene"]["regions"]
+            if r["availability"] != "unavailable" or r["region_id"] == cur]
 
 
 def item_row(S, it, locked):
     iid = it["item_id"]
-    regs = [(r["name"], r["region_id"]) for r in S["scene"]["regions"]]
+    regs = obs_choices(S, it)
     with gr.Row(elem_classes="scene-top-row"):
         nm = gr.Textbox(value=it["name"], label="物品名稱", scale=3, max_lines=1, interactive=not locked)
         ob = gr.Dropdown(regs, value=it.get("observed_region_id"), label="照片中的位置", scale=3,
@@ -1657,10 +1696,16 @@ with gr.Blocks(title="Help me tidy") as demo:
                                     gr.Warning(msg)
                                 elif find(S, "region", rid):
                                     find(S, "region", rid)["name"] = v
-                                regs = [(x["name"], x["region_id"]) for x in S["scene"]["regions"]]
-                                return (v, *[gr.update(choices=regs) for _ in range(n)])  # 只更新下拉，不重繪表單
+                                return (v, *[gr.update(choices=obs_choices(S, i)) for i in S["scene"]["items"]])  # 只更新下拉，不重繪表單
                             rbox.blur(on_rname, [state, rbox], [rbox, *idds], show_progress="hidden")
                             rbox.submit(on_rname, [state, rbox], [rbox, *idds], show_progress="hidden")
+                            if not locked:
+                                def on_av_choices(S, v, rid=r["region_id"]):
+                                    reg = find(S, "region", rid)
+                                    if reg is not None and not blocking_items(S, rid, v):
+                                        reg["availability"] = AVAIL_REV[v]
+                                    return [gr.update(choices=obs_choices(S, i)) for i in S["scene"]["items"]]
+                                rbox.av.input(on_av_choices, [state, rbox.av], idds, show_progress="hidden")
                         if not locked:
                             b = gr.Button("確認辨識並產生計畫", variant="primary", elem_id="confirm-btn")
                             b.click(None, None, None, js=BLUR_JS)
@@ -1690,9 +1735,11 @@ with gr.Blocks(title="Help me tidy") as demo:
                         if not sc or not S["scene_confirmed"]:
                             gr.Markdown("確認辨識結果後，可以在這裡新增、刪除或修改物品名稱與位置。")
                             return
-                        regs = [(r["name"], r["region_id"]) for r in sc["regions"]]
                         for it in sc["items"]:
                             loc = S["locations"].get(it["item_id"])
+                            regs = [(r["name"], r["region_id"]) for r in sc["regions"]
+                                    if r["availability"] != "unavailable"
+                                    or (loc and loc["region_id"] == r["region_id"])]
                             with gr.Row(elem_classes="loc-item-row"):
                                 with gr.Column(elem_classes=["tidy-card", "loc-fields-card"], scale=1, min_width=0):
                                     with gr.Row(elem_classes="loc-fields-row"):
@@ -1709,11 +1756,13 @@ with gr.Blocks(title="Help me tidy") as demo:
                             dl.click(panel(lambda S, iid=it["item_id"]: h_delete_item(S, iid)),
                                      [state], common, trigger_mode="once")
                         gr.Markdown("#### 新增物品")
+                        available_regions = [(r["name"], r["region_id"]) for r in sc["regions"]
+                                             if r["availability"] != "unavailable"]
                         with gr.Row(elem_classes="loc-item-row"):
                             with gr.Column(elem_classes=["tidy-card", "loc-fields-card"], scale=1, min_width=0):
                                 with gr.Row(elem_classes="loc-fields-row"):
                                     new_nm = gr.Textbox(label="物品名稱", placeholder="輸入新物品名稱", scale=1, min_width=0, max_lines=1)
-                                    new_lc = gr.Dropdown(choices=regs, value=None, label="放置位置", scale=1, min_width=0, filterable=False)
+                                    new_lc = gr.Dropdown(choices=available_regions, value=None, label="放置位置", scale=1, min_width=0, filterable=False)
                             with gr.Column(elem_classes="loc-actions-col", scale=0, min_width=36):
                                 add_b = gr.Button("＋", size="sm", min_width=36, elem_classes=["loc-circle-btn", "loc-save-btn"])
                         add_b.click(None, None, None, js=BLUR_JS)
