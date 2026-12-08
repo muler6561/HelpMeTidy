@@ -1,6 +1,6 @@
 """
 backend/main.py - Help Me Tidy FastAPI HTTP 整合層
-實作 FRONTEND_API.md 定義的 10 條 /api/v1 路由，底層串接：
+實作 FRONTEND_API.md 定義的 /api/v1 路由，底層串接：
 - backend.storage.SQLiteBackend（正式 SQLite 儲存與 ToolBackend Adapter）
 - help_me_tidy.tools.Tools / UserActions（組員 B 的工具與驗證契約）
 - Gemini Agent 模組用於照片分析、初次規劃與對話
@@ -13,7 +13,7 @@ from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from help_me_tidy.dialogue import reported_removed_item
 from help_me_tidy.scene import Item, Question, SceneAnalysis, allocate_id
 from help_me_tidy.execution import RunStopped
@@ -744,6 +744,22 @@ async def upload_images(
         revision=res["revision"],
         images=[ImageRef.model_validate(img) for img in res["data"]],
     )
+
+
+@app.get(
+    "/api/v1/sessions/{sid}/images/{image_id}",
+    response_class=Response,
+    responses={
+        200: {"content": {"image/jpeg": {}, "image/png": {}}},
+        404: {"model": HttpErrorResponse},
+    },
+)
+def download_image(sid: str, image_id: str) -> Response:
+    image = backend.get_image(sid, image_id)
+    if image is None:
+        raise ApiError(404, "IMAGE_NOT_FOUND", "這個工作階段沒有這張照片，或原始檔案已遺失。")
+    mime_type, content = image
+    return Response(content, media_type=mime_type, headers={"Cache-Control": "no-store"})
 
 
 @app.post(

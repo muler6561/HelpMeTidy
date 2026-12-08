@@ -1,6 +1,6 @@
 """
 backend/test_main.py - FastAPI HTTP 整合層端到端自動化驗收測試
-驗證 10 條 /api/v1 路由、首次展示完整劇本、錯誤碼映射、去重與 Agent 失敗降級。
+驗證 /api/v1 路由、首次展示完整劇本、錯誤碼映射、去重與 Agent 失敗降級。
 """
 
 import tempfile
@@ -41,6 +41,36 @@ class TestMainAPI(unittest.TestCase):
     def tearDown(self) -> None:
         self.backend.close()
         self.tmp_dir.cleanup()
+
+    def test_download_image_after_restart_only_within_its_session(self) -> None:
+        sid = self.client.post("/api/v1/sessions", json={"request_id": "req_owner"}).json()["session_id"]
+        other_sid = self.client.post("/api/v1/sessions", json={"request_id": "req_other"}).json()["session_id"]
+        images_path = f"/api/v1/sessions/{sid}/images"
+        upload = self.client.post(
+            images_path,
+            data={"request_id": "req_upload", "expected_revision": "0"},
+            files={"files": ("desk.jpg", FAKE_JPEG, "image/jpeg")},
+        )
+        self.assertEqual(upload.status_code, 201, upload.text)
+        image_id = upload.json()["images"][0]["image_id"]
+        self.backend.close()
+        self.backend = SQLiteBackend(
+            db_path=Path(self.tmp_dir.name) / "api_test.db",
+            images_dir=Path(self.tmp_dir.name) / "images",
+        )
+        configure_runtime(self.backend, MockAgent())
+
+        download = self.client.get(f"{images_path}/{image_id}")
+        self.assertEqual(download.status_code, 200, download.text)
+        self.assertEqual(download.headers["content-type"], "image/jpeg")
+        self.assertEqual(download.headers["cache-control"], "no-store")
+        self.assertEqual(download.content, FAKE_JPEG)
+
+        for path in (f"/api/v1/sessions/{other_sid}/images/{image_id}", f"{images_path}/img_unknown"):
+            with self.subTest(path=path):
+                missing = self.client.get(path)
+                self.assertEqual(missing.status_code, 404)
+                self.assertEqual(missing.json()["error"]["code"], "IMAGE_NOT_FOUND")
 
     def test_full_demo_workflow_end_to_end(self) -> None:
         # 1. 建立 session（含重播驗證）

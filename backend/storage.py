@@ -518,17 +518,22 @@ class SQLiteBackend:
 
     def get_image_bytes(self, session_id: str, image_id: str) -> Optional[bytes]:
         """可信圖片讀取器：依 session_id 與 image_id 從硬碟讀取原始圖片位元組。"""
+        image = self.get_image(session_id, image_id)
+        return image[1] if image is not None else None
+
+    def get_image(self, session_id: str, image_id: str) -> Optional[Tuple[str, bytes]]:
+        """取得指定工作階段的圖片 MIME 類型及原始內容。"""
         with self._lock:
             row = self._conn.execute(
-                "SELECT file_path FROM images WHERE session_id = ? AND image_id = ?",
+                "SELECT mime_type, file_path FROM images WHERE session_id = ? AND image_id = ?",
                 (session_id, image_id),
             ).fetchone()
-            if row is None:
-                return None
-            path = Path(row["file_path"])
-            if not path.exists():
-                return None
-            return path.read_bytes()
+        if row is None:
+            return None
+        try:
+            return row["mime_type"], Path(row["file_path"]).read_bytes()
+        except FileNotFoundError:
+            return None
 
     def save_scene(self, context: ToolContext, scene: SceneAnalysis) -> dict:
         """保存初始分析結果（confirmed 強制設為 False），僅允許於初始計畫前呼叫。"""

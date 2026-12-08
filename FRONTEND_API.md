@@ -28,6 +28,7 @@
 | --- | --- | --- | --- |
 | `POST /sessions` | 開始一次整理對話 | `{request_id}` | HTTP 201：`{request_id, session_id, revision: 0}` |
 | `POST /sessions/{sid}/images` | 上傳供本次 session 分析的圖片 | multipart：`request_id`、`expected_revision`、`files` | HTTP 201：`{request_id, session_id, revision, images: ImageRef[]}` |
+| `GET /sessions/{sid}/images/{image_id}` | 重新載入時取回該工作階段的原始照片 | 無 | HTTP 200：`image/jpeg` 或 `image/png` 位元組 |
 | `POST /sessions/{sid}/analysis` | 分析指定圖片及原始需求，取得待確認辨識結果 | `{request_id, expected_revision, image_ids: string[], user_message: string}` | HTTP 200：`{request_id, session_id, revision, scene: SceneAnalysis}` |
 | `PUT /sessions/{sid}/scene/confirmation` | 確認或修正辨識；保留原有物品與區域 ID | `{request_id, expected_revision, scene: SceneAnalysis}` | HTTP 200：`{request_id, session_id, revision, scene: SceneAnalysis}` |
 | `POST /sessions/{sid}/plans` | 從已確認現況及需求建立第一版計畫 | `{request_id, expected_revision, user_message: string}` | HTTP 200：`AgentResult` |
@@ -38,7 +39,7 @@
 | `GET /sessions/{sid}` | 重新載入、斷線後恢復畫面 | 無 | HTTP 200：`SessionState` |
 | `GET /sessions/{sid}/items/{item_id}/location` | 精確查詢一件物品最後確認的位置 | 無 | HTTP 200：`{session_id, revision, item_id, location: LocationRecord或null, suggested_region_id: string或null}` |
 
-圖片預設限制提案：每次 1–5 張 JPEG／PNG，每張最多 10 MiB；由後端驗證實際檔案內容。`ImageRef` 包含 `image_id`、`mime_type`、`size_bytes`，不含本機路徑或 base64。v1 前端可用選取檔案的本機預覽；重新載入後的遠端圖片預覽不在本次契約內。
+每次可上傳 1–5 張 JPEG／PNG，每張最多 10 MiB，由後端驗證實際檔案類型。`ImageRef` 只包含 `image_id`、`mime_type`、`size_bytes`。重新載入時，前端可依 `SessionState.images` 的 ID 下載缺少本機備份的照片。
 
 分析與確認接口只用於初始計畫前。確認時提交最新 scene 的完整副本，可修改名稱、觀察位置、可用狀態、尺寸及需確認標記；不可任意換 ID。新增辨識物品、增補照片與刪除物品暫不納入 v1；辨識不足以規劃時先詢問使用者。確認成功後由後端設定 `confirmed: true`。
 
@@ -128,6 +129,7 @@
 | --- | --- | --- |
 | 400 | `INVALID_REQUEST` | 修正缺少或錯誤的欄位 |
 | 404 | `SESSION_NOT_FOUND`、`ITEM_NOT_FOUND` | 顯示資源不存在，不當成無位置紀錄 |
+| 404 | `IMAGE_NOT_FOUND` | 工作階段沒有此圖片或檔案已遺失，顯示無法還原 |
 | 409 | `REVISION_CONFLICT`、`PLAN_VERSION_CONFLICT`、`SCENE_NOT_CONFIRMED`、`PLAN_ALREADY_EXISTS` | 載入最新狀態並顯示原因 |
 | 409 | `IDEMPOTENCY_CONFLICT` | 同一 request_id 被用於不同內容，修正客戶端邏輯 |
 | 409 | `REQUEST_IN_PROGRESS` | 本次操作尚未完成，等待後以同 ID 查回結果 |
