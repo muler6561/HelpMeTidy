@@ -2,6 +2,8 @@
 
 CLI 可離線執行工具並驗證計畫。FastAPI 已將 Gemini 與 SQLite 接入照片辨識、規劃和對話，Gradio 提供使用者介面。啟動方式見 [本機前後端與 Gemini](#本機前後端與-gemini)。工具契約見 [TOOLS_API.md](TOOLS_API.md)。
 
+第 8 步的測試對照、展示流程與交付清單見 [測試與交付](STEP8_ACCEPTANCE.md)。
+
 以 Docker 執行 Python CLI，透過 Google AI Studio 的 Gemini Developer API 分析照片。
 Docker 只承載程式與套件，模型在 Google 雲端執行，不需要本機 GPU。
 已實作 SceneAnalysis、結構化照片分析、離線確認、需求解析、第一版收納計畫、Agent 工具迴圈與回饋修正。
@@ -204,10 +206,17 @@ payload = result.model_dump(mode="json")
 
 ## 本機前後端與 Gemini
 
-在專案根目錄安裝 CLI、FastAPI 和 Gradio 套件，並在本機 `.env` 設定 `GEMINI_API_KEY`。
+在專案根目錄建立虛擬環境並安裝套件。將 `.env.example` 複製成 `.env`，填入 `GEMINI_API_KEY`。已有 `.env` 時沿用它。
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt -r '.\前端初版\requirements-dev.txt'
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt -r backend/requirements.txt -r front_end/requirements.txt
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+```
+
+填入金鑰後啟動後端。
+
+```powershell
 .\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
 
@@ -215,9 +224,9 @@ payload = result.model_dump(mode="json")
 
 ```powershell
 $env:TIDY_API_BASE = 'http://127.0.0.1:8000/api/v1'
-.\.venv\Scripts\python.exe '.\前端初版\app.py'
+.\.venv\Scripts\python.exe -X utf8 front_end/app.py
 ```
 
 打開 [Gradio](http://127.0.0.1:7860/)，上傳 1–5 張照片並填寫整理需求。照片分析會把本次選取的照片和房間文字交給 Gemini。確認辨識後，首次規劃及後續訊息也會呼叫 Gemini。它可以依 SQLite 的查詢結果回答位置，或提出收納條件交由後端驗證與保存。
 
-回覆會記錄在本機 SQLite。Uvicorn 日誌中的 `gemini_request` 事件可依 `request_id` 追蹤模型呼叫、延遲、錯誤和 token 用量。網頁 API 測試可用 `python -m unittest discover -s backend -t .` 執行，這批測試使用模擬模型回應。
+對話、計畫、步驟進度與位置存於 `data/help_me_tidy.db`，照片存於 `data/images/`。Uvicorn 日誌中的 `llm_request` 事件可依 `request_id` 追蹤模型呼叫、延遲、錯誤和 token 用量。後端啟動後可開啟 [OpenAPI 文件](http://127.0.0.1:8000/docs)。

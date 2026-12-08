@@ -959,7 +959,7 @@ def cache_uploads(sid, files, refs):
 
 
 def restore_photos(S, refs):
-    """回傳 (可顯示的照片路徑, 無法還原的張數)。先找本機備份，找不到再向後端要（需後端提供圖片下載）。"""
+    """回傳 (可顯示的照片路徑, 無法還原的張數)。先找本機備份，找不到再向後端下載。"""
     paths, missing = [], 0
     for ref in refs:
         p = cache_path(S["sid"], ref["image_id"], ref.get("mime_type"))
@@ -1009,17 +1009,20 @@ def load_chat(sid):
             chat = json.load(fh)
     except (OSError, ValueError):
         return None
-    return [m for m in chat if not (isinstance(m.get("content"), dict)
-                                    and not os.path.exists(m["content"].get("path", "")))]
+    if any(isinstance(m.get("content"), dict)
+           and not os.path.exists(m["content"].get("path", "")) for m in chat):
+        return None  # 由伺服器訊息及重新下載的照片重建對話。
+    return chat
 
 
 def reload_session(S):
     r = call(S, "reload", "GET", f"/sessions/{S['sid']}")
     S["scene"] = r.get("scene")
     S["scene_confirmed"] = bool((r.get("scene") or {}).get("confirmed"))
+    S["orig_conf"] = confirm_ids(S["scene"]) if S["scene"] and not S["scene_confirmed"] else []
     S["plan"] = r.get("current_plan")
-    S["plan_started"] = bool(S["plan"])
     S["qs"] = list(r.get("pending_questions") or [])
+    S["plan_started"] = bool(S["plan"] or S["qs"])
     S["locations"] = {x["item_id"]: x for x in r.get("locations", [])}
     photos, missing = restore_photos(S, r.get("images", []))
     msgs, chat, placed = r.get("messages") or [], [], False
@@ -1035,7 +1038,7 @@ def reload_session(S):
     first = next((m["text"] for m in msgs if m["role"] == "user"), S["requirement"])
     S["requirement"] = re.split(r"\s*【房間資料】", first)[0].strip() if first else first  # 房間資料不混入 /plans
     if missing and saved is None:
-        say(S, "assistant", f"（有 {missing} 張照片無法還原：這台電腦沒有備份，後端也沒有提供圖片下載。）")
+        say(S, "assistant", f"（有 {missing} 張照片暫時無法還原。）")
 
 
 # ---------- 對話 ----------
@@ -1227,14 +1230,11 @@ def h_confirm(S):
     if not sc["regions"] or not sc["items"]:
         gr.Warning("至少要有一個收納區域和一件物品")
         raise Notice("⚠️ 至少要有一個收納區域和一件物品才能產生計畫，請到「辨識結果」用「＋ 新增」補上。")
-    unk = [esc(r["name"]) for r in sc["regions"] if r["availability"] == "unknown"]
-    if unk:
-        gr.Warning("還有區域的可用狀態是「未知」")
-        raise Notice(f"⚠️ 這些區域的可用狀態還是「未知」：{'、'.join(unk)}。請到「辨識結果」改選「可用」或「不可用」。")
-    bad = [esc(x["name"]) for x in sc["regions"] + sc["items"] if x["needs_confirmation"]]
+    review = sc["items"] + [r for r in sc["regions"] if r["availability"] != "unknown"]
+    bad = [esc(x["name"]) for x in review if x["needs_confirmation"]]
     if bad:
         gr.Warning(f"還有 {len(bad)} 項沒勾「已確認」")
-        raise Notice(f"⚠️ 還有 {len(bad)} 項沒勾「已確認」：{'、'.join(bad)}。請全部檢查並勾選後才能繼續（沒勾的項目下方有紅字提醒）。")
+        raise Notice(f"⚠️ 請先檢查並確認這些項目：{'、'.join(bad)}。區域的可用狀態可以保留未知。")
     by_name = {i["name"]: bool(S["usage"].get(i["item_id"])) for i in sc["items"]}  # 新增物品的暫時 ID 會被換掉
     r = call(S, "confirm", "PUT", f"/sessions/{S['sid']}/scene/confirmation",
              {"expected_revision": S["revision"], "scene": clean_questions(S["scene"])})
@@ -1483,9 +1483,9 @@ def warn_text(kind, x):
     if not x["needs_confirmation"]:
         return ""
     if kind == "region" and x["availability"] == "unknown":
-        t = "⚠️ 可用狀態還是「未知」：請先選「可用」或「不可用」，再勾「已確認」。"
+        t = "⚠️ 可用狀態未知。可以先保留，規劃需要使用此區域時會請你確認。"
     else:
-        t = "⚠️ 這項還沒勾「已確認」，請檢查後勾選；全部勾選才能繼續。"
+        t = "⚠️ 這項還沒勾「已確認」，請檢查後勾選。"
     return f"<div class='warn'>{t}</div>"
 
 
@@ -1558,7 +1558,7 @@ def region_row(S, r, locked):
         if reg is None:
             return gr.update(), gr.update()
         if v and reg["availability"] == "unknown":
-            gr.Warning("可用狀態是「未知」時不能勾已確認，請先選「可用」或「不可用」。")
+            gr.Warning("可以保留「未知」。確定可用狀態後，再選「可用」或「不可用」並勾選。")
             reg["needs_confirmation"] = True
             return gr.update(value=False), warn_update("region", reg)
         reg["needs_confirmation"] = not v
@@ -1896,4 +1896,5 @@ if __name__ == "__main__":
     print("API base:", BASE)
     demo.queue(default_concurrency_limit=4).launch(
         theme=gr.themes.Base(primary_hue="orange", neutral_hue="stone", font=["system-ui", "sans-serif"]),
-        css=CSS, head=HEAD, allowed_paths=[CACHE_DIR], favicon_path=_ensure_favicon(), share=True)
+        css=CSS, head=HEAD, allowed_paths=[CACHE_DIR], favicon_path=_ensure_favicon(),
+        share=os.getenv("GRADIO_SHARE", "").lower() == "true")
