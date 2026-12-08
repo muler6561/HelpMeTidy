@@ -11,6 +11,7 @@ import re
 import shutil
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import gradio as gr
 from PIL import Image
@@ -214,9 +215,9 @@ html, body, gradio-app {background: var(--bg) !important;}
 #mm-box textarea, #mm-box .full-container, #mm-box .upload-button {background: transparent !important; color: var(--ink) !important;}
 #mm-box textarea {padding-left: 16px !important; padding-right: 14px !important;}
 #mm-box .thumbnails {padding-left: 12px !important;}
-#input-col {background: transparent !important; border: none !important; box-shadow: none !important; padding: 0 !important; gap: 8px !important;}
-#quick-row {background: transparent !important; border: none !important; flex-wrap: wrap !important; gap: 8px !important; padding: 0 6px !important;}
-#quick-row .qbtn {flex: 0 0 auto !important; width: auto !important; min-width: 0 !important; max-width: 100% !important; border-radius: 999px !important;
+#input-col {background: transparent !important; border: none !important; box-shadow: none !important; padding: 0 !important; gap: 8px !important; min-width: 0 !important;}
+#quick-row {background: transparent !important; border: none !important; gap: 8px !important; padding: 0 6px !important;}
+#quick-row .qbtn {flex: 0 0 auto !important; width: max-content !important; min-width: 0 !important; max-width: 100% !important; border-radius: 999px !important;
                   background: var(--card) !important; color: var(--ink) !important; border: 1px solid var(--line) !important; font-size: .9rem;}
 #quick-row .qbtn:hover {background: var(--cur) !important;}
 #mm-box .thumbnails, #mm-box .thumbnail-item {position: static !important;}
@@ -476,13 +477,13 @@ button.secondary:hover {transform: translateY(-1px); box-shadow: 0 6px 14px var(
 #chat-col #quick-row .wrap.default, #chat-col #quick-row .wrap.translucent, #chat-col #quick-row .wrap.minimal,
 #chat-col #quick-row .eta-bar, #chat-col #quick-row .progress-text, #chat-col #quick-row .meta-text,
 #chat-col .eta-bar {display: none !important;}
-/* 第一張圖：氣泡最多一行（不換行、可水平滑動）＋最右側固定關閉按鈕 */
-#quick-row {align-items: center !important; flex-wrap: nowrap !important; overflow-x: auto !important;
-    overflow-y: hidden !important; scrollbar-width: none !important; -ms-overflow-style: none !important;}
-#quick-row::-webkit-scrollbar {display: none !important;}
-#quick-row .qbtn {white-space: nowrap !important; flex: 0 0 auto !important;}
-#q-close-btn {position: sticky !important; right: 0 !important; z-index: 5 !important;}
-#q-close-btn {margin-left: auto !important; flex: 0 0 32px !important; width: 32px !important; min-width: 32px !important;
+/* 選項在獨立的一行內捲動，關閉鈕留在捲動區外。 */
+#quick-row {align-items: center !important; flex-wrap: nowrap !important; min-width: 0 !important;}
+#quick-scroll {flex: 1 1 0 !important; flex-wrap: nowrap !important; min-width: 0 !important;
+    align-items: center !important; overflow-x: auto !important; overflow-y: hidden !important; padding: 2px 0 !important;}
+#quick-scroll .qbtn {white-space: normal !important; overflow-wrap: anywhere; user-select: none;}
+#quick-scroll.is-dragging, #quick-scroll.is-dragging .qbtn {cursor: grabbing !important;}
+#q-close-btn {flex: 0 0 32px !important; width: 32px !important; min-width: 32px !important;
     max-width: 32px !important; height: 32px !important; min-height: 32px !important; padding: 0 !important;
     border-radius: 50% !important; background: var(--card) !important; color: var(--muted) !important;
     border: 1px solid var(--line) !important; display: inline-flex !important; align-items: center !important;
@@ -1714,7 +1715,8 @@ with gr.Blocks(title="Help me tidy") as demo:
                           group_consecutive_messages=False)
             with gr.Column(elem_id="input-col"):
                 with gr.Row(visible=False, elem_id="quick-row") as qrow:
-                    qb = [gr.Button("", visible=False, size="sm", elem_classes="qbtn") for _ in range(QN)]
+                    with gr.Row(elem_id="quick-scroll"):
+                        qb = [gr.Button("", visible=False, size="sm", elem_classes="qbtn") for _ in range(QN)]
                     q_close = gr.Button("✕", size="sm", scale=0, min_width=32, elem_id="q-close-btn")
                 mm = gr.MultimodalTextbox(show_label=False, file_types=["image"], file_count="multiple", lines=1,
                                           max_lines=6, placeholder="描述你的需求，例如：課本不要放抽屜，水壺每天用",
@@ -1890,6 +1892,9 @@ def _ensure_favicon():
     if not os.path.exists(path):
         Image.open(BytesIO(base64.b64decode(BROOM_B64))).save(path, "PNG")
     return path
+
+
+HEAD += "<script>\n" + Path(__file__).with_name("quick_scroll.js").read_text(encoding="utf-8") + "\n</script>"
 
 
 if __name__ == "__main__":
